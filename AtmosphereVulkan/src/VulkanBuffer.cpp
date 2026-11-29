@@ -228,11 +228,12 @@ VulkanBuffer& VulkanBuffer::operator=(VulkanBuffer&& other) noexcept
         if (mappedPtr != nullptr && memory != VK_NULL_HANDLE) {
             vkUnmapMemory(device, memory);
         }
+		//A buffer should not remain bound to memory that has already been freed.
+		if (buffer != VK_NULL_HANDLE) {
+			vkDestroyBuffer(device, buffer, nullptr);
+		}
         if (memory != VK_NULL_HANDLE) {
             vkFreeMemory(device, memory, nullptr);
-        }
-        if (buffer != VK_NULL_HANDLE) {
-            vkDestroyBuffer(device, buffer, nullptr);
         }
 
         // 2. Steal resources from other
