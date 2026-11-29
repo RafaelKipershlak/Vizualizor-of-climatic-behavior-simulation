@@ -19,6 +19,7 @@
 #include "Camera.h"
 #include "Texture.h"
 #include <cmath>
+#include <algorithm>
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -94,6 +95,44 @@ std::vector<uint32_t> generateSphereIndices(
     return indices;
 }
 
+std::vector<Particle> generateTestParticles(uint32_t count, float earthRadius)
+{
+    std::vector<Particle> particles;
+    particles.reserve(count);
+
+    const float PI = 3.14159265359f;
+    const float goldenAngle = PI * (3.0f - std::sqrt(5.0f));
+
+    for (uint32_t i = 0; i < count; i++)
+    {
+        // Evenly distribute points over a sphere (Fibonacci sphere)
+        float y = 1.0f - (static_cast<float>(i) / static_cast<float>(count - 1)) * 2.0f;
+        float rAtY = std::sqrt(std::max(0.0f, 1.0f - y * y));
+        float theta = goldenAngle * static_cast<float>(i);
+
+        // Place slightly above the Earth's surface
+        float altitude = 0.04f + 0.08f * static_cast<float>(i % 10) / 10.0f;
+        float r = earthRadius + altitude;
+
+        Particle p{};
+        p.position[0] = r * std::cos(theta) * rAtY;
+        p.position[1] = r * y;
+        p.position[2] = r * std::sin(theta) * rAtY;
+
+        // Equator (~+35°C) to Poles (~-50°C)
+        p.temperature = 35.0f - 85.0f * std::abs(y);
+
+        p.velocity[0] = 0.0f;
+        p.velocity[1] = 0.0f;
+        p.velocity[2] = 0.0f;
+        p.packedAttributes = 0;
+
+        particles.push_back(p);
+    }
+
+    return particles;
+}
+
 static int MAX_FRAMES_IN_FLIGHT = 2;
 
 void draw(VulkanSetup* vkSetup, GLFWwindow* window)
@@ -166,8 +205,33 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     auto earthAttrs = EarthVertex::getAttributeDescriptions();
     std::vector<VkVertexInputAttributeDescription> attributes(earthAttrs.begin(), earthAttrs.end());
 
+    std::vector<VkVertexInputBindingDescription> particleBindings = {
+        Particle::getBindingDescription()
+    };
 
+    auto particleAttrs = Particle::getAttributeDescriptions();
+    std::vector<VkVertexInputAttributeDescription> particleAttributes(
+        particleAttrs.begin(),
+        particleAttrs.end()
+    );
 
+    GraphicsPipelineConfig particleConfig{};
+    particleConfig.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    particleConfig.depthWriteEnable = VK_FALSE; // Depth-tested against Earth, but particles don't block each other
+    particleConfig.blendingEnable = VK_TRUE;    // Smooth alpha blending for soft circular dots
+
+    GraphicsPipeline particlePipeline(
+        device,
+        surface.getFormat().format,
+        extend,
+        particleBindings,
+        particleAttributes,
+        "shaders/particle.vert.spv",
+        "shaders/particle.frag.spv",
+        depthResourses.getFormat(),
+        cameraDescriptorSetLayout,
+        particleConfig
+    );
     //std::vector<VkVertexInputAttributeDescription> attributes = { attribute };
 
     GraphicsPipelineConfig meshConfig{};
@@ -307,6 +371,27 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         sizeof(CameraUniform),
         BufferType::Uniform,
         MemoryType::CpuToGpu
+    );
+
+    std::vector<Particle> particles = generateTestParticles(5000, radius);
+    VkDeviceSize pBufferSize = sizeof(Particle) * particles.size();
+
+    VulkanBuffer pStagingBuffer(
+        device,
+        physicalDevice,
+        pBufferSize,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        MemoryType::CpuToGpu
+    );
+
+    pStagingBuffer.copyVector(particles);
+
+    VulkanBuffer particleBuffer(
+        device,
+        physicalDevice,
+        pBufferSize,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        MemoryType::GpuOnly
     );
 
     // Load Earth texture into VkImage
@@ -449,6 +534,30 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 iBufferSize
             );
 
+            VkBufferCopy reg3{};
+            reg3.size = pBufferSize;
+            reg3.srcOffset = 0;
+            reg3.dstOffset = 0;
+
+            vkCmdCopyBuffer(
+                vkSetup->getCommandBuffer(i),
+                pStagingBuffer.getBuffer(),
+                particleBuffer.getBuffer(),
+                1,
+                &reg3
+            );
+
+            Sync::bufferBarrier(
+                vkSetup->getCommandBuffer(i),
+                particleBuffer.getBuffer(),
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+                0,
+                pBufferSize
+            );
+
             vkSetup->StopRecording(i);
             vkSetup->submitCommandBuffer(i);
         }
@@ -582,7 +691,11 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             camera.updateVerticalPosition(-0.1f); // move backwards
         }
 
-       
+        // Update the camera's yaw and pitch based on mouse movement
+        // They recalculate the sine/cosine values that camera.getViewMatrix() uses
+        camera.updateCameraYaw();
+        camera.updateCameraPitch();
+
         // Gets the latest projection and view matrices from your camera. 
         // And Copies both matrices into the uniform buffer. we do that after input processing b
         // because we want the matrices to reflect the camera's latest position and orientation for this frame.
@@ -660,8 +773,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 VK_INDEX_TYPE_UINT32
             );
 
-            camera.updateCameraYaw();
-            camera.updateCameraPitch();
+            
 
             // 2. Initialize the struct using proper C++ curly braces {}
             PushConstants pushConstants = {
@@ -685,6 +797,39 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 0,                                     // Start at index 0
                 0,                                     // No vertex offset
                 0                                      // Start at instance 0
+            );
+
+
+            // --- Draw Climate Particles ---
+            particlePipeline.bind(commandBuffer);
+
+            vkCmdBindDescriptorSets(
+                commandBuffer,
+                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                particlePipeline.getPipelineLayout(),
+                0,
+                1,
+                &cameraDescriptorSet,
+                0,
+                nullptr
+            );
+
+            VkBuffer particleBufferHandle = particleBuffer.getBuffer();
+            VkDeviceSize particleOffset = 0;
+            vkCmdBindVertexBuffers(
+                commandBuffer,
+                0,
+                1,
+                &particleBufferHandle,
+                &particleOffset
+            );
+
+            vkCmdDraw(
+                commandBuffer,
+                static_cast<uint32_t>(particles.size()), // Number of particles
+                1,                                       // 1 instance
+                0,                                       // First vertex
+                0                                        // First instance
             );
 
             // End rendering
@@ -742,7 +887,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     // 1. Destroy graphics pipeline and pipeline layout
     pipeline.destroy();
-
+    particlePipeline.destroy();
     // 2. Destroy descriptor pool (also frees cameraDescriptorSet)
     if (cameraDescriptorPool != VK_NULL_HANDLE)
     {

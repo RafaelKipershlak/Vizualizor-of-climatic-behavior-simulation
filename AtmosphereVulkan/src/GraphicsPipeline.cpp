@@ -42,8 +42,8 @@ GraphicsPipeline::GraphicsPipeline(VkDevice device, VkFormat colorFormat, VkExte
 
         depthStencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
 
-        depthStencil.depthTestEnable = config.depthWriteEnable; // This tells Vulkan to perform a depth comparison for fragments.
-        depthStencil.depthWriteEnable = config.topology; // When a fragment passes the depth test, its depth value can be written into the depth image.
+        depthStencil.depthTestEnable = VK_TRUE; // This tells Vulkan to perform a depth comparison for fragments.
+        depthStencil.depthWriteEnable = config.depthWriteEnable; // When a fragment passes the depth test, its depth value can be written into the depth image.
         depthStencil.depthCompareOp = VK_COMPARE_OP_LESS; // If the new fragment's depth is smaller than the depth already stored in the image, the fragment passes.
 
         depthStencil.depthBoundsTestEnable = VK_FALSE;
@@ -132,7 +132,7 @@ GraphicsPipeline::GraphicsPipeline(VkDevice device, VkFormat colorFormat, VkExte
     VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
 
     inputAssembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    inputAssembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; // every 3 point represent a triangle, no reuse for the same points
+    inputAssembly.topology = config.topology; // Make sure this is NOT hardcoded to VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
     inputAssembly.primitiveRestartEnable = VK_FALSE;
 
     //==========================================================
@@ -222,6 +222,13 @@ GraphicsPipeline::GraphicsPipeline(VkDevice device, VkFormat colorFormat, VkExte
         VK_COLOR_COMPONENT_B_BIT |
         VK_COLOR_COMPONENT_A_BIT;
 
+    // Set the blending factors and operations for color and alpha channels.
+    colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    colorBlendAttachment.colorBlendOp        = VK_BLEND_OP_ADD;
+    colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    colorBlendAttachment.alphaBlendOp        = VK_BLEND_OP_ADD;
     VkPipelineColorBlendStateCreateInfo colorBlending{};
 
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
