@@ -24,7 +24,6 @@
 #include <cstring>
 #include <stdexcept>
 
-
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
     uint32_t stacks,
