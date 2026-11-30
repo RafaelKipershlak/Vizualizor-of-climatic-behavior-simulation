@@ -133,6 +133,28 @@ std::vector<Particle> generateTestParticles(uint32_t count, float earthRadius)
     return particles;
 }
 
+std::vector<Particle> loadParticlesFromBin(const std::string& filepath)
+{
+    std::ifstream file(filepath, std::ios::binary);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open particle binary file: " + filepath);
+    }
+
+    FrameHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(FrameHeader));
+    if (header.magicNumber != 0x434C494D) {
+        throw std::runtime_error("Invalid .bin magic number in: " + filepath);
+    }
+
+    std::vector<Particle> particles(header.particleCount);
+    file.read(reinterpret_cast<char*>(particles.data()),
+              particles.size() * sizeof(Particle));
+
+    std::cout << "Loaded " << particles.size() << " particles from " << filepath
+              << " (T range: [" << header.minTemp << ", " << header.maxTemp << "])\n";
+    return particles;
+}
+
 static int MAX_FRAMES_IN_FLIGHT = 2;
 
 void draw(VulkanSetup* vkSetup, GLFWwindow* window)
@@ -373,7 +395,12 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         MemoryType::CpuToGpu
     );
 
-    std::vector<Particle> particles = generateTestParticles(5000, radius);
+    // Before:
+    // std::vector<Particle> particles = generateTestParticles(5000, radius);
+
+    // After:
+    std::vector<Particle> particles = loadParticlesFromBin("data/bin_real/frame_000000.bin");
+
     VkDeviceSize pBufferSize = sizeof(Particle) * particles.size();
 
     VulkanBuffer pStagingBuffer(
@@ -640,7 +667,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // store the rendered image so it can be presented
 
-        colorAttachment.clearValue.color = { { 0.1f, 0.1f, 0.1f, 1.0f } };
+        colorAttachment.clearValue.color = { { 0.02f, 0.03f, 0.06f, 1.0f } };
 
         VkRenderingInfo renderingInfo{};
         renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;

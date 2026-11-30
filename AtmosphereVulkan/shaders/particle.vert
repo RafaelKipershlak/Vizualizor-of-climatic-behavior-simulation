@@ -25,7 +25,7 @@ void main()
     gl_Position  = camera.projectionMatrix * viewPos;
 
     // Tell Vulkan how large (in pixels) to draw this point
-    gl_PointSize = 4.0;
+    gl_PointSize = 8.0;
 
     // Hand temperature and wind speed to the fragment shader for coloring
     fragTemp  = inTemperature;

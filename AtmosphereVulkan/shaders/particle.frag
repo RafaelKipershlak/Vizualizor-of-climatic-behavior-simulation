@@ -10,13 +10,13 @@ layout(location = 0) out vec4 outColor;
 // 3. Helper function: maps temperature (-60°C to +60°C) to a scientific color scale
 vec3 temperatureToColor(float temp)
 {
-    // Convert [-60, +60] into a [0.0, 1.0] percentage
-    float t = clamp((temp + 60.0) / 120.0, 0.0, 1.0);
+   // Dimensionless temperature range (cold ~0.2, hot ~4.0+)
+    float t = clamp((temp - 0.2) / (4.0 - 0.2), 0.0, 1.0);
 
-    vec3 cold = vec3(0.1, 0.3, 1.0); // Deep blue (-60°C)
-    vec3 cool = vec3(0.0, 0.9, 0.9); // Cyan      (-20°C)
-    vec3 warm = vec3(1.0, 0.9, 0.1); // Yellow    (+20°C)
-    vec3 hot  = vec3(1.0, 0.2, 0.1); // Red       (+60°C)
+    vec3 cold = vec3(0.1, 0.3, 1.0); // Deep blue
+    vec3 cool = vec3(0.0, 0.9, 0.9); // Cyan
+    vec3 warm = vec3(1.0, 0.9, 0.1); // Yellow
+    vec3 hot  = vec3(1.0, 0.2, 0.1); // Red
 
     if (t < 0.33)
         return mix(cold, cool, t / 0.33);
