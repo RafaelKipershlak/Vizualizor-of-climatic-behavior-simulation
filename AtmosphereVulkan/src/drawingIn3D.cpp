@@ -20,6 +20,9 @@
 #include "Texture.h"
 #include <cmath>
 #include <algorithm>
+#include "UIManager.h"
+#include <memory>
+
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -159,6 +162,12 @@ static int MAX_FRAMES_IN_FLIGHT = 2;
 
 void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 {
+    bool framebufferResized = false;
+    glfwSetWindowUserPointer(window, &framebufferResized);
+    glfwSetFramebufferSizeCallback(window, [](GLFWwindow* win, int, int) {
+    auto* flag = static_cast<bool*>(glfwGetWindowUserPointer(win));
+    if (flag) *flag = true;
+    });
     VkDevice device = vkSetup->getDevice();
     VkPhysicalDevice physicalDevice = vkSetup->getPhysicalDevice();
 
@@ -179,7 +188,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     VkExtent2D extend = surface.getExtent();
 
     // 3. Create depth resources
-    DepthResources depthResourses(physicalDevice, device, extend);
+    auto depthResourses = std::make_unique<DepthResources>(physicalDevice, device, extend);
 
     std::array<VkDescriptorSetLayoutBinding, 2> layoutBindings{};
 
@@ -250,7 +259,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         particleAttributes,
         "shaders/particle.vert.spv",
         "shaders/particle.frag.spv",
-        depthResourses.getFormat(),
+        depthResourses -> getFormat(),
         cameraDescriptorSetLayout,
         particleConfig
     );
@@ -270,7 +279,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         attributes,
         "shaders/sphere.vert.spv",
         "shaders/sphere.frag.spv",
-        depthResourses.getFormat(),
+        depthResourses -> getFormat(),
         cameraDescriptorSetLayout,
         meshConfig
     );
@@ -279,7 +288,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     VkRenderingAttachmentInfo depthAttachment{};
     depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 
-    depthAttachment.imageView = depthResourses.getImageView();
+    depthAttachment.imageView = depthResourses -> getImageView();
     depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
 
     depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -598,10 +607,78 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     Camera camera(surface.getExtent().width, surface.getExtent().height);
 
+
+    UIManager ui(
+    window,
+    vkSetup->getInstance(),
+    physicalDevice,
+    device,
+    vkSetup->getGraphicsFamily(),
+    vkSetup->getGraphicsQueue(),
+    swapchain.getSwapchainImageCount(),
+    surface.getFormat().format,
+    depthResourses -> getFormat()
+    );
+
+    UIState uiState{};
+    double lastTime = glfwGetTime();
+    float  fps      = 60.0f;
+
+    auto recreateSwapchain = [&]() {
+    int fbW = 0, fbH = 0;
+    glfwGetFramebufferSize(window, &fbW, &fbH);
+    while (fbW == 0 || fbH == 0)
+    {
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        glfwWaitEvents();
+    }
+
+    vkDeviceWaitIdle(device);
+
+    surface.refresh();
+    extend = surface.getExtent();
+    swapchain.recreate(surface, device);
+
+    depthResourses = std::make_unique<DepthResources>(physicalDevice, device, extend);
+    depthAttachment.imageView = depthResourses->getImageView();
+    depthInitialized = false;
+
+    camera.updateAspectRatio(extend.width, extend.height);
+    framebufferResized = false;
+    };
     //keep the window open
     while (!glfwWindowShouldClose(window))
     {
         glfwPollEvents();
+
+        double now       = glfwGetTime();
+        float  deltaTime = static_cast<float>(now - lastTime);
+        lastTime         = now;
+        if (deltaTime > 0.0f) fps = 0.9f * fps + 0.1f * (1.0f / deltaTime);
+
+        if (uiState.isPlaying)
+        {
+            uiState.alpha += deltaTime * uiState.playbackSpeed;
+            if (uiState.alpha >= 1.0f)
+            {
+                uiState.alpha -= 1.0f;
+                uiState.currentFrame++;
+                if (uiState.currentFrame >= uiState.totalFrames)
+                {
+                    uiState.currentFrame = uiState.loopPlayback ? 0 : uiState.totalFrames - 1;
+                    if (!uiState.loopPlayback) uiState.isPlaying = false;
+                }
+            }
+        }
+
+        ui.drawUI(uiState, fps);
+
+        
+        if (uiState.requestResetView)
+        {
+            camera = Camera(extend.width, extend.height);
+            uiState.requestResetView = false;
+        }
 
         //wait for the current frame previos rendering and presentation to finish
         VkFence currentFence = frameSync.getInFlightFence(currentFrame);
@@ -624,6 +701,11 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             &imageIndex
         );
 
+        if (result == VK_ERROR_OUT_OF_DATE_KHR)
+        {
+            recreateSwapchain();
+            continue;
+        }
         if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
         {
             throw std::runtime_error("Failed to acquire swapchain image!");
@@ -667,7 +749,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
         colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE; // store the rendered image so it can be presented
 
-        colorAttachment.clearValue.color = { { 0.02f, 0.03f, 0.06f, 1.0f } };
+        colorAttachment.clearValue.color = { { 0.0005f, 0.0009f, 0.002f, 1.0f } };
 
         VkRenderingInfo renderingInfo{};
         renderingInfo.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
@@ -685,7 +767,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         //angleX += 0.01f;
         //angleY += 0.01f;
 
-        if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS)
+        if (!ui.wantsMouse() && glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS)
         {
             double mouseX, mouseY;
 
@@ -697,25 +779,28 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         {
             camera.setFirstMouse(true);
         }
-        
-        if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)
-        {
-            camera.updateHorizontalPosition(0.1f);
-        }
 
-        if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)
+        if (!ui.wantsKeyboard())
         {
-            camera.updateHorizontalPosition(-0.1f);
-        }
+            if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)
+            {
+                camera.updateHorizontalPosition(0.1f);
+            }
 
-        if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)
-        {
-            camera.updateVerticalPosition(0.1f); // move forward
-        }
+            if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)
+            {
+                camera.updateHorizontalPosition(-0.1f);
+            }
 
-        if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
-        {
-            camera.updateVerticalPosition(-0.1f); // move backwards
+            if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)
+            {
+                camera.updateVerticalPosition(0.1f); // move forward
+            }
+
+            if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
+            {
+                camera.updateVerticalPosition(-0.1f); // move backwards
+            }
         }
 
         // Update the camera's yaw and pitch based on mouse movement
@@ -759,12 +844,26 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             // transfare the depth image layout and use
             if (!depthInitialized)
             {
-                depthResourses.transitionLayout(commandBuffer);
+                depthResourses -> transitionLayout(commandBuffer);
                 depthInitialized = true;
             }
 
             // Begin rendering
             vkCmdBeginRendering(commandBuffer, &renderingInfo);
+
+            VkViewport viewport{};
+            viewport.x        = 0.0f;
+            viewport.y        = 0.0f;
+            viewport.width    = static_cast<float>(extend.width);
+            viewport.height   = static_cast<float>(extend.height);
+            viewport.minDepth = 0.0f;
+            viewport.maxDepth = 1.0f;
+            vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+
+            VkRect2D scissor{};
+            scissor.offset = { 0, 0 };
+            scissor.extent = extend;
+            vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
 
             // Tell Vulkan which graphics pipeline to use for subsequent draw commands.
             pipeline.bind(commandBuffer);
@@ -859,6 +958,8 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 0                                        // First instance
             );
 
+            ui.render(commandBuffer);
+
             // End rendering
             vkCmdEndRendering(commandBuffer);
 
@@ -903,10 +1004,10 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         presentInfo.pImageIndices = &imageIndex;
 
         VkResult presentResult = vkQueuePresentKHR(vkSetup->getGraphicsQueue(), &presentInfo);
-        if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR) {
-            // Handle resize
+        if (presentResult == VK_ERROR_OUT_OF_DATE_KHR || presentResult == VK_SUBOPTIMAL_KHR || framebufferResized)
+        {
+            recreateSwapchain();
         }
-
         currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
     }
     // Ensure the GPU is completely idle before local resources start destroying
@@ -915,6 +1016,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     // 1. Destroy graphics pipeline and pipeline layout
     pipeline.destroy();
     particlePipeline.destroy();
+    ui.destroy();
     // 2. Destroy descriptor pool (also frees cameraDescriptorSet)
     if (cameraDescriptorPool != VK_NULL_HANDLE)
     {
@@ -956,7 +1058,7 @@ int drawCube()
     GLFWwindow* window = glfwCreateWindow(
         1280,
         720,
-        "cube drawing",
+        "4D Climate Visualizer",
         nullptr,
         nullptr
     );

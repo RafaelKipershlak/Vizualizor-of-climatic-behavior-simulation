@@ -25,6 +25,32 @@ if(NOT glfw3_FOUND)
     FetchContent_MakeAvailable(glfw)
 endif()
 
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG        v1.91.6
+)
+FetchContent_MakeAvailable(imgui)
+
+add_library(imgui STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp
+)
+
+target_include_directories(imgui PUBLIC
+    ${imgui_SOURCE_DIR}
+    ${imgui_SOURCE_DIR}/backends
+)
+
+target_link_libraries(imgui PUBLIC
+    Vulkan::Vulkan
+    glfw
+)
+
 find_package(glm QUIET)
 if(NOT glm_FOUND)
     message(STATUS "Fetching GLM...")
@@ -63,6 +89,8 @@ set(PROJECT_SOURCES
     src/Camera.h
     src/Texture.cpp
     src/Texture.h
+    src/UIManager.cpp
+    src/UIManager.h
 )
 
 add_executable(ClimateVisualizer ${PROJECT_SOURCES})
@@ -80,6 +108,7 @@ target_link_libraries(ClimateVisualizer PRIVATE
     Vulkan::Vulkan
     glfw
     glm::glm
+    imgui
 )
 
 # 6. Windows Visual Studio specific settings (prevents min/max macro bugs)
