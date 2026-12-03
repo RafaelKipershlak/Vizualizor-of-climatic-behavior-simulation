@@ -405,7 +405,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     // std::vector<Particle> particles = generateTestParticles(5000, radius);
 
     // After:
-    std::vector<Particle> particles = loadParticlesFromBin("data/bin_real/frame_000000.bin");
+    std::vector<Particle> particles = loadParticlesFromBin("data/frame_000000.bin");
 
     VkDeviceSize pBufferSize = sizeof(Particle) * particles.size();
 
