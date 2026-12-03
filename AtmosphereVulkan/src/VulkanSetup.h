@@ -22,10 +22,12 @@ class VulkanSetup
         VkQueue transferQueue{ VK_NULL_HANDLE };
 
         VkCommandPool commandPool{ VK_NULL_HANDLE };
+        VkCommandPool computeCommandPool = VK_NULL_HANDLE;
         VkCommandPool transferCommandPool{ VK_NULL_HANDLE };
 
         // Multi-command buffer management
         std::vector<VkCommandBuffer> commandBuffers;
+        std::vector<VkCommandBuffer> computeCommandBuffers;
         uint32_t activeIndex{ 0 };
 
     public:
@@ -38,6 +40,7 @@ class VulkanSetup
 
         // Allocate N command buffers (e.g., up to 3)
         bool createCommandBuffers(uint32_t count = 3);
+        bool createComputeCommandBuffers(uint32_t count = 3);
 
         // Command Recording API
         bool StartRecording(uint32_t bufferIndex = 0);
@@ -48,6 +51,16 @@ class VulkanSetup
             VkSemaphore waitSemaphore = VK_NULL_HANDLE,
             VkSemaphore signalSemaphore = VK_NULL_HANDLE,
             VkFence fence= VK_NULL_HANDLE
+        );
+
+        bool StartComputeRecording(uint32_t bufferIndex = 0);
+        bool StopComputeRecording(uint32_t bufferIndex = 0);
+
+        void submitComputeCommandBuffer(
+            uint32_t bufferIndex = 0,
+            VkSemaphore waitSemaphore = VK_NULL_HANDLE,
+            VkSemaphore signalSemaphore = VK_NULL_HANDLE,
+            VkFence fence = VK_NULL_HANDLE
         );
 
         // =====================================================
@@ -81,6 +94,25 @@ class VulkanSetup
         uint32_t getDeviceCount() const noexcept { return deviceCount; }
         uint32_t getQueueFamilyCount() const noexcept { return queueFamilyCount; }
         uint32_t getCommandBuffersCount() const noexcept { return commandBuffers.size(); }
+
+        VkCommandPool getComputeCommandPool() const noexcept
+        {
+            return computeCommandPool;
+        }
+
+        VkCommandBuffer getComputeCommandBuffer(uint32_t index = 0) const noexcept
+        {
+            if (index < computeCommandBuffers.size())
+                return computeCommandBuffers[index];
+
+            std::cout << "Error: Compute command buffer index out of bounds!\n";
+            return VK_NULL_HANDLE;
+        }
+
+        uint32_t getComputeCommandBuffersCount() const noexcept
+        {
+            return static_cast<uint32_t>(computeCommandBuffers.size());
+        }
         
 };
 

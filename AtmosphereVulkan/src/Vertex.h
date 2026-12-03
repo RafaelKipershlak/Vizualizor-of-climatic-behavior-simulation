@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vulkan/vulkan.h>
 #include "Camera.h"
+#include "ParticleFormat.h"
 
 struct Vertex
 {
@@ -86,68 +87,46 @@ struct EarthVertex
 };
 
 // =========================================================================
-// 2. FrameHeader (48-byte binary header at the start of each .bin frame)
+// 3. CoarseWater (Strictly 48-byte std430 layout for coarse-water data .bin mmap & GPU SSBOs)
 // =========================================================================
-struct FrameHeader
+struct alignas(16) CoarseWater
 {
-    uint32_t magicNumber = 0x434C494D; // "CLIM" file signature
-    uint32_t version = 1;
-    uint64_t timestampUnix = 0;        // Simulation timestamp (seconds)
-    uint32_t particleCount = 0;        // Up to 5,000,000
-    uint32_t gridCellCount = 0;        // Number of spatial partition cells
-    float    minTemp = 0.0f;           // Dataset metadata for UI normalization
-    float    maxTemp = 0.0f;
-    uint32_t reserved[4]{};            // Pads header to 48 bytes (multiple of 16)
-};
-static_assert(sizeof(FrameHeader) == 48, "FrameHeader must be 48 bytes to keep Particle[0] 16-byte aligned.");
+    // 16 bytes
+    int32_t ix;
+    int32_t iy;
+    int32_t iz;
+    float qLiquid;
 
-// =========================================================================
-// 3. Particle (Strictly 32-byte std430 layout for .bin mmap & GPU SSBOs)
-// =========================================================================
-struct alignas(16) Particle
+    // 16 bytes
+    float velocity[3];
+    float temperature;
+
+    // 16 bytes
+    float dropSize;
+    //float reserved[3];
+};
+
+static_assert(sizeof(CoarseWater) == 48);
+static_assert(alignof(CoarseWater) == 16);
+static_assert(offsetof(CoarseWater, iy) == 4);
+static_assert(offsetof(CoarseWater, iz) == 8);
+static_assert(offsetof(CoarseWater, qLiquid) == 12);
+static_assert(offsetof(CoarseWater, velocity) == 16);
+static_assert(offsetof(CoarseWater, temperature) == 28);
+static_assert(offsetof(CoarseWater, dropSize) == 32);
+
+struct alignas(16) CoarseWaterFileHeader
 {
-    float    position[3];       // 12 bytes: Cartesian (x, y, z) on/above Earth sphere (Offset 0)
-    float    temperature;       //  4 bytes: Kelvin / Celsius                          (Offset 12)
-    float    velocity[3];       // 12 bytes: Wind vector (vx, vy, vz) m/s              (Offset 16)
-    uint32_t packedAttributes;  //  4 bytes: [Humidity(8b), CloudWater(8b), LatentHeat(8b), PhaseFlags(8b)] (Offset 28)
+    uint32_t magic;
+    uint32_t version;
+    uint32_t particleCount;
+    uint32_t frame;
 
-    static VkVertexInputBindingDescription getBindingDescription()
-    {
-        VkVertexInputBindingDescription binding{};
-        binding.binding = 0;
-        binding.stride = sizeof(Particle);
-        binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
-        return binding;
-    }
-
-    static std::array<VkVertexInputAttributeDescription, 4> getAttributeDescriptions()
-    {
-        std::array<VkVertexInputAttributeDescription, 4> attrs{};
-
-        attrs[0].binding = 0;
-        attrs[0].location = 0;
-        attrs[0].format = VK_FORMAT_R32G32B32_SFLOAT;
-        attrs[0].offset = offsetof(Particle, position);
-
-        attrs[1].binding = 0;
-        attrs[1].location = 1;
-        attrs[1].format = VK_FORMAT_R32_SFLOAT;
-        attrs[1].offset = offsetof(Particle, temperature);
-
-        attrs[2].binding = 0;
-        attrs[2].location = 2;
-        attrs[2].format = VK_FORMAT_R32G32B32_SFLOAT;
-        attrs[2].offset = offsetof(Particle, velocity);
-
-        attrs[3].binding = 0;
-        attrs[3].location = 3;
-        attrs[3].format = VK_FORMAT_R32_UINT;
-        attrs[3].offset = offsetof(Particle, packedAttributes);
-
-        return attrs;
-    }
+    float time;
+    float gridStep;
 };
-static_assert(sizeof(Particle) == 32, "Particle must be strictly 32 bytes for std430 alignment.");
+
+static_assert(sizeof(CoarseWaterFileHeader) == 32);
 
 // =========================================================================
 // 4. ComputeOutputMeta (Indirect Draw Command + Live Viewport Histograms)

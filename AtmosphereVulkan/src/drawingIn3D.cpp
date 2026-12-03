@@ -20,6 +20,10 @@
 #include "Texture.h"
 #include <cmath>
 #include <algorithm>
+#include "CoarseWaterConverter.h"
+#include "MmapStreamer.h"
+#include <cstring>
+#include <stdexcept>
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -592,6 +596,414 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     vkQueueWaitIdle(vkSetup->getGraphicsQueue());
 
+
+    // ============================================
+    // Step A � Map and validate the particle frame
+    // ============================================
+
+    constexpr uint32_t FRAME_FILE_MAGIC = 0x434C494D; // "CLIM"
+    constexpr uint32_t FRAME_FILE_VERSION = 1;
+
+    MmapStreamer particleStreamer;
+
+    if (!particleStreamer.open("data/frame_000000.bin"))
+    {
+        throw std::runtime_error("Failed to map particle frame!");
+    }
+
+    // First, make sure the file is large enough to contain its header.
+    if (particleStreamer.size() < sizeof(FrameHeader))
+    {
+        throw std::runtime_error("Particle frame is too small!");
+    }
+
+    // Copy the header into a properly aligned local object.
+    FrameHeader frameHeader{};
+
+    std::memcpy(
+        &frameHeader,
+        particleStreamer.data(),
+        sizeof(FrameHeader)
+    );
+
+    // Validate the header.
+    if (frameHeader.magicNumber != FRAME_FILE_MAGIC)
+    {
+        throw std::runtime_error("Invalid particle frame magic!");
+    }
+
+    if (frameHeader.version != FRAME_FILE_VERSION)
+    {
+        throw std::runtime_error("Unsupported particle frame version!");
+    }
+
+    if (frameHeader.particleCount == 0)
+    {
+        throw std::runtime_error("Particle frame contains no particles!");
+    }
+
+    // Calculate the expected particle payload size.
+    VkDeviceSize particleDataSize =
+        static_cast<VkDeviceSize>(frameHeader.particleCount) * sizeof(Particle);
+
+    // The payload starts immediately after the 48-byte header.
+    VkDeviceSize expectedFileSize =
+        sizeof(FrameHeader) + particleDataSize;
+
+    // Verify that the actual file size matches the header.
+    if (particleStreamer.size() != expectedFileSize)
+    {
+        throw std::runtime_error(
+            "Particle frame size does not match its header!"
+        );
+    }
+
+    std::cout << "Particle frame timestamp: "
+        << frameHeader.timestampUnix << '\n';
+
+    std::cout << "Particle count: "
+        << frameHeader.particleCount << '\n';
+
+    std::cout << "Particle data size: "
+        << particleDataSize << " bytes\n";
+
+    std::cout << "Total file size: "
+        << expectedFileSize << " bytes\n";
+
+    // Get the beginning of the particle payload.
+    // Skip the 48-byte FrameHeader.
+    const char* particleData =
+        static_cast<const char*>(particleStreamer.data())
+        + sizeof(FrameHeader);
+
+    //==========================================
+    // Step B � Create the two buffers
+    //==========================================
+    
+    // Map and validate the file
+    VulkanBuffer stagingBuffer(
+        device,
+        physicalDevice,
+        particleDataSize,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        MemoryType::CpuToGpu
+    );
+
+    // 	Input particle data
+    VulkanBuffer bufferA(
+        device,
+        physicalDevice,
+        particleDataSize,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        MemoryType::GpuOnly
+    );
+
+    // 	Compute output
+    VulkanBuffer bufferB(
+        device,
+        physicalDevice,
+        particleDataSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        MemoryType::GpuOnly
+    );
+
+    //	Additional simulation buffer
+    VulkanBuffer bufferC(
+        device,
+        physicalDevice,
+        particleDataSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        MemoryType::GpuOnly
+    );
+
+    // Particle data prepared for rendering
+    VulkanBuffer renderQueue(
+        device,
+        physicalDevice,
+        particleDataSize,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        MemoryType::GpuOnly
+    );
+
+    // Parameters for indirect drawing
+    VulkanBuffer indirectDrawBuffer(
+        device,
+        physicalDevice,
+        sizeof(VkDrawIndirectCommand),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+        MemoryType::GpuOnly
+    );
+
+    std::vector<const VulkanBuffer*> particleBuffers =
+    {
+        &bufferA,
+        &bufferB,
+        &bufferC
+    };
+
+    ComputeShaders particleCompute(
+        device,
+        particleBuffers,
+        "shaders/particle_copy.comp.spv"
+    );
+
+    // Copy particle bytes from the mapped file into staging memory.
+    stagingBuffer.copyTo(
+        particleData,
+        particleDataSize
+    );
+
+    // ==========================================
+    // Step C � Record the GPU copy
+    // ==========================================
+
+    if (!vkSetup->StartRecording(0))
+    {
+        throw std::runtime_error("Failed to start particle upload command buffer!");
+    }
+
+    VkCommandBuffer commandBuffer = vkSetup->getCommandBuffer(0);
+
+    VkBufferCopy copyRegion{};
+    copyRegion.srcOffset = 0;
+    copyRegion.dstOffset = 0;
+    copyRegion.size = particleDataSize;
+
+    vkCmdCopyBuffer(
+        commandBuffer,
+        stagingBuffer.getBuffer(),
+        bufferA.getBuffer(),
+        1,
+        &copyRegion
+    );
+
+    Sync::bufferBarrier(
+        commandBuffer,
+        bufferA.getBuffer(),
+
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+
+        0,
+        particleDataSize
+    );
+
+
+    if (!vkSetup->StopRecording(0))
+    {
+        throw std::runtime_error("Failed to finish particle upload command buffer!");
+    }
+
+    vkSetup->submitCommandBuffer(0);
+
+    // Wait until the GPU has completed the upload.
+    VkResult uploadResult = vkQueueWaitIdle(vkSetup->getGraphicsQueue());
+
+    if (uploadResult != VK_SUCCESS)
+    {
+        throw std::runtime_error("Particle upload failed!");
+    }
+
+    std::cout << "Particle upload completed successfully!\n";
+
+    const Particle* originalParticles =
+        reinterpret_cast<const Particle*>(particleData);
+
+    std::cout << "\n=== Original CPU Particle ===\n";
+
+    for (uint32_t i = 0; i < frameHeader.particleCount; i++)
+    {
+        std::cout << "Particle " << i << '\n';
+
+        std::cout << "Position: "
+            << originalParticles[i].position[0] << ", "
+            << originalParticles[i].position[1] << ", "
+            << originalParticles[i].position[2] << '\n';
+
+        std::cout << "Temperature: "
+            << originalParticles[i].temperature << '\n';
+
+        std::cout << "Velocity: "
+            << originalParticles[i].velocity[0] << ", "
+            << originalParticles[i].velocity[1] << ", "
+            << originalParticles[i].velocity[2] << '\n';
+
+        std::cout << "Packed attributes: 0x"
+            << std::hex << originalParticles[i].packedAttributes
+            << std::dec << '\n';
+    }
+
+    // We no longer need the mapped file.
+    //particleStreamer.close();
+
+    // for testing, get the data back to check if its ok
+   // --------------------------------------------------------------
+    VulkanBuffer readbackBuffer(
+        device,
+        physicalDevice,
+        particleDataSize,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        MemoryType::GpuToCpu
+    );
+    // --------------------------------------------------------------
+
+
+    // Use the actual number from ParticleFileHeader.
+    uint32_t particleCount = frameHeader.particleCount;
+
+    uint32_t groupX = (particleCount + 63) / 64;
+
+    if (!vkSetup->StartComputeRecording(0))
+    {
+        throw std::runtime_error("Failed to start compute command buffer!");
+    }
+
+    VkCommandBuffer computeCommandBuffer = vkSetup->getComputeCommandBuffer(0);
+
+    // 1. Execute compute shader
+    particleCompute.recordDispatch(
+        computeCommandBuffer,
+        groupX
+    );
+
+    // 2. Synchronize compute writes with transfer reads
+    Sync::bufferBarrier(
+        computeCommandBuffer,
+        bufferB.getBuffer(),
+
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_READ_BIT,
+
+        0,
+        particleDataSize
+    );
+
+    // 3. Copy Buffer B into the readback buffer
+    VkBufferCopy readbackCopy{};
+    readbackCopy.srcOffset = 0;
+    readbackCopy.dstOffset = 0;
+    readbackCopy.size = particleDataSize;
+
+    vkCmdCopyBuffer(
+        computeCommandBuffer,
+        bufferB.getBuffer(),
+        readbackBuffer.getBuffer(),
+        1,
+        &readbackCopy
+    );
+
+    if (!vkSetup->StopComputeRecording(0))
+    {
+        throw std::runtime_error("Failed to finish compute command buffer!");
+    }
+
+    vkSetup->submitComputeCommandBuffer(0);
+
+    VkResult computeResult = vkQueueWaitIdle(vkSetup->getComputeQueue());
+
+    if (computeResult != VK_SUCCESS)
+    {
+        throw std::runtime_error("Compute execution failed!");
+    }
+    // ==========================================
+    // Temporary CPU readback test
+    // ==========================================
+
+    void* mappedReadback = nullptr;
+
+    VkResult mapResult = vkMapMemory(
+        device,
+        readbackBuffer.getMemory(),
+        0,
+        VK_WHOLE_SIZE,
+        0,
+        &mappedReadback
+    );
+
+    if (mapResult != VK_SUCCESS)
+    {
+        throw std::runtime_error("Failed to map readback memory!");
+    }
+
+    // Invalidate cached memory before CPU reads GPU-written data.
+    VkMappedMemoryRange invalidateRange{};
+    invalidateRange.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    invalidateRange.memory = readbackBuffer.getMemory();
+    invalidateRange.offset = 0;
+    invalidateRange.size = VK_WHOLE_SIZE;
+
+    VkResult invalidateResult = vkInvalidateMappedMemoryRanges(
+        device,
+        1,
+        &invalidateRange
+    );
+
+    if (invalidateResult != VK_SUCCESS)
+    {
+        vkUnmapMemory(device, readbackBuffer.getMemory());
+        throw std::runtime_error("Failed to invalidate readback memory!");
+    }
+
+    // Interpret the memory as an array of particles.
+    const Particle* particles =
+        static_cast<const Particle*>(mappedReadback);
+
+    for (uint32_t i = 0; i < particleCount; i++)
+    {
+        std::cout << "\nParticle " << i << '\n';
+
+        std::cout << "Position: "
+            << particles[i].position[0] << ", "
+            << particles[i].position[1] << ", "
+            << particles[i].position[2] << '\n';
+
+        std::cout << "Temperature: "
+            << particles[i].temperature << '\n';
+
+        std::cout << "Velocity: "
+            << particles[i].velocity[0] << ", "
+            << particles[i].velocity[1] << ", "
+            << particles[i].velocity[2] << '\n';
+
+        std::cout << "Packed attributes: 0x"
+            << std::hex << particles[i].packedAttributes
+            << std::dec << '\n';
+    }
+
+    std::cout << "\n=== Comparison ===\n";
+
+    for (uint32_t i = 0; i < particleCount; i++)
+    {
+        bool identical =
+            std::memcmp(
+                &originalParticles[i],
+                &particles[i],
+                sizeof(Particle)
+            ) == 0;
+
+        std::cout << "Particle " << i << ": "
+            << (identical ? "IDENTICAL" : "DIFFERENT")
+            << '\n';
+    }
+
+    // We no longer need the mapped file.
+    particleStreamer.close();
+    // Unmap after printing.
+    vkUnmapMemory(device, readbackBuffer.getMemory());
+
+    // ===========================================================================
+    // start rendering 
+    // ===========================================================================
     int currentFrame = 0;
     uint32_t imageIndex = 0;
     bool depthInitialized = false;
@@ -988,6 +1400,7 @@ int drawCube()
         //connect to the vulkan setup
         VulkanSetup vkSetup(extintionCount, extensions);
         vkSetup.createCommandBuffers();
+        vkSetup.createComputeCommandBuffers(1);
         draw(&vkSetup, window);
     }
     

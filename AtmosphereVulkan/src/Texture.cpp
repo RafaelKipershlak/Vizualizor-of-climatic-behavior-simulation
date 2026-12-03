@@ -6,7 +6,7 @@
 #include <stdexcept>
 
 #define STB_IMAGE_IMPLEMENTATION
-#include "external/stb_image.h"
+#include "../external/stb_image.h"
 
 Texture::Texture(
     VkPhysicalDevice physicalDevice,

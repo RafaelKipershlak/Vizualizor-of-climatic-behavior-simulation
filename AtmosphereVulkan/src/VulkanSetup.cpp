@@ -130,9 +130,9 @@ VulkanSetup::VulkanSetup(uint32_t extensionCount, const char** extensions)
 	if (computeFamily == UINT32_MAX)  computeFamily = graphicsFamily;
     if (transferFamily == UINT32_MAX) transferFamily = graphicsFamily;
 
-	if (graphicsFamily == UINT32_MAX)
+	if (graphicsFamily == UINT32_MAX || computeFamily == UINT32_MAX)
 	{
-		std::cout << "Failed to find a suitable graphics queue family!\n";
+		std::cout << "GPU does not support the required graphics/compute queues!\n";
 		return;
 	}
 
@@ -221,6 +221,27 @@ VulkanSetup::VulkanSetup(uint32_t extensionCount, const char** extensions)
 	
 	std::cout << "Command pool created successfully!\n";
 
+	// Dedicated Compute Command Pool
+	VkCommandPoolCreateInfo computePoolInfo{};
+	computePoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+	computePoolInfo.queueFamilyIndex = computeFamily;
+	computePoolInfo.flags =
+		VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
+		VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+
+	if (vkCreateCommandPool(
+		device,
+		&computePoolInfo,
+		nullptr,
+		&computeCommandPool) != VK_SUCCESS)
+	{
+		throw std::runtime_error(
+			"Failed to create compute command pool!"
+		);
+	}
+
+	std::cout << "Compute command pool created successfully!\n";
+
 	// Dedicated Transfer Command Pool for Async Loader Thread (Figure 4)
 	VkCommandPoolCreateInfo transferPoolInfo{};
     transferPoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -276,6 +297,54 @@ bool VulkanSetup::createCommandBuffers(uint32_t count) {
 	std::cout << "Command buffer allocated successfully!\n";
 	return true;
 }
+bool VulkanSetup::createComputeCommandBuffers(uint32_t count)
+{
+	if (computeCommandPool == VK_NULL_HANDLE)
+		return false;
+
+	if (count == 0)
+		return false;
+
+	// Free previously allocated command buffers.
+	if (!computeCommandBuffers.empty())
+	{
+		vkFreeCommandBuffers(
+			device,
+			computeCommandPool,
+			static_cast<uint32_t>(computeCommandBuffers.size()),
+			computeCommandBuffers.data()
+		);
+
+		computeCommandBuffers.clear();
+	}
+
+	computeCommandBuffers.resize(count);
+
+	VkCommandBufferAllocateInfo allocInfo{};
+
+	allocInfo.sType =
+		VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+
+	allocInfo.commandPool = computeCommandPool;
+	allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocInfo.commandBufferCount = count;
+
+	VkResult result = vkAllocateCommandBuffers(
+		device,
+		&allocInfo,
+		computeCommandBuffers.data()
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		computeCommandBuffers.clear();
+		return false;
+	}
+
+	std::cout << "Compute command buffers allocated successfully!\n";
+
+	return true;
+}
 
 bool VulkanSetup::StartRecording(uint32_t bufferIndex) {
 	// Check if command buffer was allocated successfully
@@ -324,6 +393,62 @@ bool VulkanSetup::StopRecording(uint32_t bufferIndex) {
 	return true;
 }
 
+bool VulkanSetup::StartComputeRecording(uint32_t bufferIndex)
+{
+	if (bufferIndex >= computeCommandBuffers.size())
+	{
+		std::cout << "Invalid compute command buffer index!\n";
+		return false;
+	}
+
+	vkResetCommandBuffer(computeCommandBuffers[bufferIndex], 0);
+
+	VkCommandBufferBeginInfo beginInfo{};
+
+	beginInfo.sType =
+		VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+	VkResult result = vkBeginCommandBuffer(
+		computeCommandBuffers[bufferIndex],
+		&beginInfo
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to begin compute command buffer recording!\n";
+		return false;
+	}
+
+	std::cout << "Compute command buffer recording started!\n";
+
+	return true;
+}
+
+bool VulkanSetup::StopComputeRecording(uint32_t bufferIndex)
+{
+	if (bufferIndex >= computeCommandBuffers.size())
+	{
+		std::cout << "Invalid compute command buffer index!\n";
+		return false;
+	}
+
+	VkResult result = vkEndCommandBuffer(
+		computeCommandBuffers[bufferIndex]
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to finish compute command buffer recording!\n";
+		return false;
+	}
+
+	std::cout << "Compute command buffer recording finished!\n";
+
+	return true;
+}
+
 void VulkanSetup::submitCommandBuffer(
 	uint32_t bufferIndex,
 	VkSemaphore waitSemaphore,
@@ -366,6 +491,57 @@ void VulkanSetup::submitCommandBuffer(
 		fence
 	);
 }
+
+void VulkanSetup::submitComputeCommandBuffer(
+	uint32_t bufferIndex,
+	VkSemaphore waitSemaphore,
+	VkSemaphore signalSemaphore,
+	VkFence fence)
+{
+	if (bufferIndex >= computeCommandBuffers.size())
+	{
+		std::cout << "Invalid compute command buffer index!\n";
+		return;
+	}
+
+	VkPipelineStageFlags waitStages[] =
+	{
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+	};
+
+	VkSubmitInfo submitInfo{};
+
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+
+	if (waitSemaphore != VK_NULL_HANDLE)
+	{
+		submitInfo.waitSemaphoreCount = 1;
+		submitInfo.pWaitSemaphores = &waitSemaphore;
+		submitInfo.pWaitDstStageMask = waitStages;
+	}
+
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &computeCommandBuffers[bufferIndex];
+
+	if (signalSemaphore != VK_NULL_HANDLE)
+	{
+		submitInfo.signalSemaphoreCount = 1;
+		submitInfo.pSignalSemaphores = &signalSemaphore;
+	}
+
+	VkResult result = vkQueueSubmit(
+		computeQueue,
+		1,
+		&submitInfo,
+		fence
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		throw std::runtime_error("Failed to submit compute command buffer!");
+	}
+}
+
 VulkanSetup::~VulkanSetup() {
 	std::cout << "\n";
 
@@ -378,6 +554,10 @@ VulkanSetup::~VulkanSetup() {
         if (commandPool != VK_NULL_HANDLE) {
             vkDestroyCommandPool(device, commandPool, nullptr);
         }
+		if (computeCommandPool != VK_NULL_HANDLE)
+		{
+			vkDestroyCommandPool(device, computeCommandPool, nullptr);
+		}
         vkDestroyDevice(device, nullptr);
     }
 

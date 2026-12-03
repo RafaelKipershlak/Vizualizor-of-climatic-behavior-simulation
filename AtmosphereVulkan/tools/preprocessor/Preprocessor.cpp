@@ -10,47 +10,25 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include "../../src/ParticleFormat.h"
 
-#include <nlohmann/json.hpp>
+//#include <nlohmann/json.hpp>
 
 namespace fs = std::filesystem;
-using json = nlohmann::json;
+//using json = nlohmann::json;
 
 constexpr float PI = 3.14159265358979323846f;
 
-// =========================================================================
-// Binary Contract — Matches Vertex.h byte-for-byte (std430 aligned)
-// =========================================================================
-struct FrameHeader {
-    uint32_t magicNumber = 0x434C494D; // "CLIM"
-    uint32_t version = 1;
-    uint64_t timestampUnix = 0;        // Simulation timestamp (seconds)
-    uint32_t particleCount = 0;        // Up to 5,000,000+
-    uint32_t gridCellCount = 0;        // Spatial partition cells
-    float    minTemp = 0.0f;           // Dataset metadata for UI normalization
-    float    maxTemp = 0.0f;
-    uint32_t reserved[4]{};            // Pads header to 48 bytes (multiple of 16)
-};
-static_assert(sizeof(FrameHeader) == 48, "FrameHeader must be 48 bytes to keep Particle[0] 16-byte aligned.");
-
-struct alignas(16) Particle {
-    float    position[3];       // Offset 0  (12 bytes): Cartesian (x, y, z)
-    float    temperature;       // Offset 12 ( 4 bytes): Temperature
-    float    velocity[3];       // Offset 16 (12 bytes): Wind vector (vx, vy, vz)
-    uint32_t packedAttributes;  // Offset 28 ( 4 bytes): [Humidity(8b), CloudWater(8b), LatentHeat(8b), PhaseFlags(8b)]
-};
-static_assert(sizeof(Particle) == 32, "Particle must be strictly 32 bytes for std430 alignment.");
-
 // Pack 4 normalized atmospheric attributes into 1 uint32_t (4 bytes)
 static uint32_t packAttributes(float humidityNorm, float cloudWaterNorm,
-                               float latentHeatNorm, uint8_t phaseFlags) {
+    float latentHeatNorm, uint8_t phaseFlags) {
     auto toByte = [](float v) -> uint32_t {
         return static_cast<uint32_t>(std::round(std::clamp(v, 0.0f, 1.0f) * 255.0f));
-    };
-    return (toByte(humidityNorm)   << 0)  |
-           (toByte(cloudWaterNorm) << 8)  |
-           (toByte(latentHeatNorm) << 16) |
-           (static_cast<uint32_t>(phaseFlags) << 24);
+        };
+    return (toByte(humidityNorm) << 0) |
+        (toByte(cloudWaterNorm) << 8) |
+        (toByte(latentHeatNorm) << 16) |
+        (static_cast<uint32_t>(phaseFlags) << 24);
 }
 
 // =========================================================================
@@ -109,16 +87,18 @@ static ClimateSample evaluateClimateField(const SyntheticParticle& sp, float R, 
     // 1. 3-Cell Overturning (Hadley: 0-30°, Ferrel: 30-60°, Polar: 60-90°)
     float cellPhase = 6.0f * sp.lat;
     float vMeridional = -1.2f * std::sin(cellPhase) * std::cos(PI * hNorm);
-    float vVertical   =  0.6f * std::cos(cellPhase) * std::sin(PI * hNorm);
+    float vVertical = 0.6f * std::cos(cellPhase) * std::sin(PI * hNorm);
 
     // 2. Zonal Winds (Trade Winds, Mid-Latitude Westerlies + Jet Stream, Polar Easterlies)
     float vZonal = 0.0f;
     if (absLat < PI / 6.0f) {
         vZonal = -2.0f * std::cos(3.0f * absLat) * (1.0f - 1.5f * hNorm);
-    } else if (absLat < PI / 3.0f) {
+    }
+    else if (absLat < PI / 3.0f) {
         float jet = std::sin(3.0f * (absLat - PI / 6.0f));
         vZonal = (2.2f + 2.8f * std::exp(-std::pow((hNorm - 0.65f) / 0.25f, 2.0f))) * jet;
-    } else {
+    }
+    else {
         vZonal = -1.5f * std::cos(3.0f * (absLat - PI / 3.0f));
     }
 
@@ -129,7 +109,7 @@ static ClimateSample evaluateClimateField(const SyntheticParticle& sp, float R, 
     // 3. Temperature T in advisor range [0.1, 10.0]
     float cosLat = std::cos(sp.lat);
     float T = 0.4f + 4.2f * (cosLat * cosLat) * std::exp(-1.4f * hNorm)
-            + 0.25f * std::sin(sp.lon - 0.05f * time) * cosLat;
+        + 0.25f * std::sin(sp.lon - 0.05f * time) * cosLat;
     T = std::clamp(T, 0.1f, 10.0f);
 
     // 4. Humidity q in advisor range [0.0, 0.1]
@@ -139,8 +119,8 @@ static ClimateSample evaluateClimateField(const SyntheticParticle& sp, float R, 
     q = std::clamp(q, 0.0f, 0.1f);
 
     // Derive packed attributes: Humidity, CloudWater, LatentHeat, PhaseFlags
-    float humidNorm  = q / 0.1f;
-    float cloudNorm  = (humidNorm > 0.55f && hNorm > 0.15f && hNorm < 0.65f) ? (humidNorm - 0.55f) / 0.45f : 0.0f;
+    float humidNorm = q / 0.1f;
+    float cloudNorm = (humidNorm > 0.55f && hNorm > 0.15f && hNorm < 0.65f) ? (humidNorm - 0.55f) / 0.45f : 0.0f;
     float latentNorm = std::clamp(cloudNorm * std::max(0.0f, vVertical), 0.0f, 1.0f);
     uint8_t phaseFlags = 0;
     if (cloudNorm > 0.1f)  phaseFlags |= (1u << 0); // Bit 0: Condensation / Cloud
@@ -151,9 +131,9 @@ static ClimateSample evaluateClimateField(const SyntheticParticle& sp, float R, 
     float cosLon = std::cos(sp.lon);
     float sinLon = std::sin(sp.lon);
 
-    Vec3 e_r   = { -cosLat * cosLon,  cosLat * sinLon, -sinLat };
-    Vec3 e_lat = {  sinLat * cosLon, -sinLat * sinLon, -cosLat };
-    Vec3 e_lon = {  sinLon,           cosLon,           0.0f   };
+    Vec3 e_r = { -cosLat * cosLon,  cosLat * sinLon, -sinLat };
+    Vec3 e_lat = { sinLat * cosLon, -sinLat * sinLon, -cosLat };
+    Vec3 e_lon = { sinLon,           cosLon,           0.0f };
 
     Vec3 vel = {
         vVertical * e_r.x + vMeridional * e_lat.x + vZonal * e_lon.x,
@@ -179,7 +159,7 @@ static void initSyntheticParticles(std::vector<SyntheticParticle>& list, uint32_
     float rMax3 = (R + H) * (R + H) * (R + H);
 
     for (uint32_t i = 0; i < count; ++i) {
-        float r   = std::cbrt(rMin3 + u01(rng) * (rMax3 - rMin3));
+        float r = std::cbrt(rMin3 + u01(rng) * (rMax3 - rMin3));
         float lat = std::asin(2.0f * u01(rng) - 1.0f);
         float lon = (2.0f * u01(rng) - 1.0f) * PI;
         list[i] = { r, lat, lon, static_cast<int>(i % 2) };
@@ -187,7 +167,7 @@ static void initSyntheticParticles(std::vector<SyntheticParticle>& list, uint32_
 }
 
 static void advectParticles(std::vector<SyntheticParticle>& list, const std::vector<ClimateSample>& samples,
-                            float R, float H, float dt) {
+    float R, float H, float dt) {
     for (size_t i = 0; i < list.size(); ++i) {
         Vec3 nextPos = {
             samples[i].pos.x + samples[i].vel.x * dt,
@@ -196,7 +176,7 @@ static void advectParticles(std::vector<SyntheticParticle>& list, const std::vec
         };
         float r, lat, lon;
         cartesianToSpherical(nextPos, r, lat, lon);
-        list[i].r   = std::clamp(r, R + 0.25f, R + H - 0.25f);
+        list[i].r = std::clamp(r, R + 0.25f, R + H - 0.25f);
         list[i].lat = std::clamp(lat, -PI * 0.495f, PI * 0.495f);
         list[i].lon = lon;
     }
@@ -255,20 +235,20 @@ static int runGenerateBin(const fs::path& outDir, uint32_t numParticles, uint32_
         float time = f * dt;
         for (uint32_t i = 0; i < numParticles; ++i) {
             samples[i] = evaluateClimateField(state[i], R, H, time);
-            gpuParticles[i].position[0]      = samples[i].pos.x;
-            gpuParticles[i].position[1]      = samples[i].pos.y;
-            gpuParticles[i].position[2]      = samples[i].pos.z;
-            gpuParticles[i].temperature      = samples[i].T;
-            gpuParticles[i].velocity[0]      = samples[i].vel.x;
-            gpuParticles[i].velocity[1]      = samples[i].vel.y;
-            gpuParticles[i].velocity[2]      = samples[i].vel.z;
+            gpuParticles[i].position[0] = samples[i].pos.x;
+            gpuParticles[i].position[1] = samples[i].pos.y;
+            gpuParticles[i].position[2] = samples[i].pos.z;
+            gpuParticles[i].temperature = samples[i].T;
+            gpuParticles[i].velocity[0] = samples[i].vel.x;
+            gpuParticles[i].velocity[1] = samples[i].vel.y;
+            gpuParticles[i].velocity[2] = samples[i].vel.z;
             gpuParticles[i].packedAttributes = samples[i].packed;
         }
 
         fs::path outFile = outDir / formatFrameName("bin", f);
         if (!writeBinaryFrame(outFile, static_cast<double>(time), gpuParticles)) return 1;
         std::cout << "[generate-bin] Wrote " << outFile.filename().string()
-                  << " (" << fs::file_size(outFile) << " bytes)\n";
+            << " (" << fs::file_size(outFile) << " bytes)\n";
 
         advectParticles(state, samples, R, H, dt);
     }
@@ -340,6 +320,7 @@ struct RawJsonFrame {
     std::vector<Particle> particles;
 };
 
+/*
 static bool loadJsonFrame(const fs::path& filepath, RawJsonFrame& out) {
     std::ifstream ifs(filepath);
     if (!ifs) return false;
@@ -356,13 +337,13 @@ static bool loadJsonFrame(const fs::path& filepath, RawJsonFrame& out) {
         float q = p.value("q", 0.0f);
         float humidNorm = std::clamp(q / 0.1f, 0.0f, 1.0f);
 
-        out.particles[i].position[0]      = p.at("x").get<float>();
-        out.particles[i].position[1]      = p.at("y").get<float>();
-        out.particles[i].position[2]      = p.at("z").get<float>();
-        out.particles[i].temperature      = p.at("T").get<float>();
-        out.particles[i].velocity[0]      = 0.0f;
-        out.particles[i].velocity[1]      = 0.0f;
-        out.particles[i].velocity[2]      = 0.0f;
+        out.particles[i].position[0] = p.at("x").get<float>();
+        out.particles[i].position[1] = p.at("y").get<float>();
+        out.particles[i].position[2] = p.at("z").get<float>();
+        out.particles[i].temperature = p.at("T").get<float>();
+        out.particles[i].velocity[0] = 0.0f;
+        out.particles[i].velocity[1] = 0.0f;
+        out.particles[i].velocity[2] = 0.0f;
         out.particles[i].packedAttributes = packAttributes(humidNorm, 0.0f, 0.0f, 0);
     }
     return true;
@@ -408,7 +389,8 @@ static int runConvertJsonToBin(const fs::path& inDir, const fs::path& outDir) {
                 curr.particles[i].velocity[1] = (next.particles[i].position[1] - curr.particles[i].position[1]) * invDt;
                 curr.particles[i].velocity[2] = (next.particles[i].position[2] - curr.particles[i].position[2]) * invDt;
             }
-        } else if (f > 0 && prev.particles.size() == curr.particles.size()) {
+        }
+        else if (f > 0 && prev.particles.size() == curr.particles.size()) {
             float invDt = (curr.time > prev.time) ? static_cast<float>(1.0 / (curr.time - prev.time)) : 1.0f;
             for (size_t i = 0; i < curr.particles.size(); ++i) {
                 curr.particles[i].velocity[0] = (curr.particles[i].position[0] - prev.particles[i].position[0]) * invDt;
@@ -420,15 +402,16 @@ static int runConvertJsonToBin(const fs::path& inDir, const fs::path& outDir) {
         fs::path outFile = outDir / (jsonFiles[f].stem().string() + ".bin");
         if (!writeBinaryFrame(outFile, curr.time, curr.particles)) return 1;
         std::cout << "[convert] " << jsonFiles[f].filename().string()
-                  << " -> " << outFile.filename().string()
-                  << " (" << curr.particles.size() << " particles, "
-                  << fs::file_size(outFile) << " bytes)\n";
+            << " -> " << outFile.filename().string()
+            << " (" << curr.particles.size() << " particles, "
+            << fs::file_size(outFile) << " bytes)\n";
 
         prev = std::move(curr);
         curr = std::move(next);
     }
     return 0;
 }
+*/
 
 // =========================================================================
 // Mode 4: Per-Particle .dat -> Per-Frame .bin Transposer
@@ -497,8 +480,8 @@ static Particle parseDatRowToParticle(const std::string& line, double& outTime) 
 }
 
 static int runConvertDatToBin(const fs::path& inDir, const fs::path& outDir,
-                              uint32_t maxFrames = 0, uint32_t stride = 1,
-                              uint32_t framesPerBatch = 50) {
+    uint32_t maxFrames = 0, uint32_t stride = 1,
+    uint32_t framesPerBatch = 50) {
     fs::create_directories(outDir);
 
     // 1. Collect and sort all particle_*.dat files
@@ -536,8 +519,8 @@ static int runConvertDatToBin(const fs::path& inDir, const fs::path& outDir,
 
     const uint32_t numParticles = static_cast<uint32_t>(datFiles.size());
     std::cout << "[convert-dat] Found " << numParticles << " particles, "
-              << totalRows << " timesteps -> exporting " << totalOutputFrames
-              << " frames (stride=" << stride << ", batch=" << framesPerBatch << ")\n";
+        << totalRows << " timesteps -> exporting " << totalOutputFrames
+        << " frames (stride=" << stride << ", batch=" << framesPerBatch << ")\n";
 
     // 3. Transpose in RAM-safe frame batches
     for (uint32_t batchStart = 0; batchStart < totalOutputFrames; batchStart += framesPerBatch) {
@@ -631,20 +614,20 @@ static bool loadBinaryFrame(const fs::path& binFile, FrameHeader& header, std::v
 
     if (header.magicNumber != 0x434C494D) { // "CLIM"
         std::cerr << "Error: Invalid magic number (0x" << std::hex << header.magicNumber
-                  << std::dec << "). Expected 0x434C494D.\n";
+            << std::dec << "). Expected 0x434C494D.\n";
         return false;
     }
 
     const size_t expectedSize = sizeof(FrameHeader) + static_cast<size_t>(header.particleCount) * sizeof(Particle);
     if (fileSize != expectedSize) {
         std::cerr << "Error: Size mismatch! File is " << fileSize
-                  << " bytes, expected " << expectedSize << " bytes.\n";
+            << " bytes, expected " << expectedSize << " bytes.\n";
         return false;
     }
 
     particles.resize(header.particleCount);
     ifs.read(reinterpret_cast<char*>(particles.data()),
-             particles.size() * sizeof(Particle));
+        particles.size() * sizeof(Particle));
     return static_cast<bool>(ifs);
 }
 
@@ -704,8 +687,8 @@ static bool exportSingleBinToJson(const fs::path& binFile, const fs::path& jsonF
 
     ofs << "  ]\n}\n";
     std::cout << "[bin-to-json] " << binFile.filename().string()
-              << " -> " << jsonFile.string()
-              << " (" << count << "/" << header.particleCount << " particles)\n";
+        << " -> " << jsonFile.string()
+        << " (" << count << "/" << header.particleCount << " particles)\n";
     return true;
 }
 
@@ -744,11 +727,11 @@ static int runBinToJson(const fs::path& inPath, const fs::path& outPath, uint32_
 int main(int argc, char* argv[]) {
     auto printUsage = []() {
         std::cout << "Usage:\n"
-                  << "  ClimatePreprocessor generate-json <out_dir> <num_particles> <num_frames>\n"
-                  << "  ClimatePreprocessor generate-bin  <out_dir> <num_particles> <num_frames>\n"
-                  << "  ClimatePreprocessor convert       <in_json_dir> <out_bin_dir>\n"
-                  << "  ClimatePreprocessor convert-dat   <in_dat_dir> <out_bin_dir> [max_frames] [stride]\n";
-    };
+            << "  ClimatePreprocessor generate-json <out_dir> <num_particles> <num_frames>\n"
+            << "  ClimatePreprocessor generate-bin  <out_dir> <num_particles> <num_frames>\n"
+            << "  ClimatePreprocessor convert       <in_json_dir> <out_bin_dir>\n"
+            << "  ClimatePreprocessor convert-dat   <in_dat_dir> <out_bin_dir> [max_frames] [stride]\n";
+        };
 
     if (argc < 4) {
         printUsage();
@@ -773,11 +756,12 @@ int main(int argc, char* argv[]) {
             );
         }
         if (mode == "convert" && argc == 4) {
-            return runConvertJsonToBin(argv[2], argv[3]);
+            //return runConvertJsonToBin(argv[2], argv[3]);
+            return 0;
         }
         if (mode == "convert-dat" && argc >= 4 && argc <= 6) {
             uint32_t maxFrames = (argc >= 5) ? static_cast<uint32_t>(std::stoul(argv[4])) : 0;
-            uint32_t stride    = (argc >= 6) ? static_cast<uint32_t>(std::stoul(argv[5])) : 1;
+            uint32_t stride = (argc >= 6) ? static_cast<uint32_t>(std::stoul(argv[5])) : 1;
             if (stride == 0) {
                 std::cerr << "Error: stride must be at least 1.\n";
                 return 1;
@@ -788,7 +772,8 @@ int main(int argc, char* argv[]) {
             uint32_t maxParticles = (argc == 5) ? static_cast<uint32_t>(std::stoul(argv[4])) : 0;
             return runBinToJson(argv[2], argv[3], maxParticles);
         }
-    } catch (const std::exception& e) {
+    }
+    catch (const std::exception& e) {
         std::cerr << "Error parsing numeric arguments: " << e.what() << "\n";
         printUsage();
         return 1;
