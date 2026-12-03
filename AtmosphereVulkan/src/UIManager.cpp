@@ -1,0 +1,523 @@
+#include "UIManager.h"
+
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_vulkan.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+
+namespace
+{
+    bool isSrgbFormat(VkFormat format)
+    {
+        return format == VK_FORMAT_B8G8R8A8_SRGB
+            || format == VK_FORMAT_R8G8B8A8_SRGB
+            || format == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+    }
+
+    float toLinearChannel(int channel255, bool linearize)
+    {
+        float v = static_cast<float>(channel255) / 255.0f;
+        return linearize ? std::pow(v, 2.2f) : v;
+    }
+
+    ImVec4 makeColor(int r, int g, int b, float a, bool linearize)
+    {
+        return ImVec4(
+            toLinearChannel(r, linearize),
+            toLinearChannel(g, linearize),
+            toLinearChannel(b, linearize),
+            a
+        );
+    }
+
+    ImU32 makeU32(int r, int g, int b, int a, bool linearize)
+    {
+        return IM_COL32(
+            static_cast<int>(toLinearChannel(r, linearize) * 255.0f),
+            static_cast<int>(toLinearChannel(g, linearize) * 255.0f),
+            static_cast<int>(toLinearChannel(b, linearize) * 255.0f),
+            a
+        );
+    }
+}
+
+UIManager::UIManager(
+    GLFWwindow*      window,
+    VkInstance       instance,
+    VkPhysicalDevice physicalDevice,
+    VkDevice         device,
+    uint32_t         graphicsFamily,
+    VkQueue          graphicsQueue,
+    uint32_t         swapchainImageCount,
+    VkFormat         colorFormat,
+    VkFormat         depthFormat)
+    : device(device), useLinearColors(isSrgbFormat(colorFormat))
+{
+    VkDescriptorPoolSize poolSizes[] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 }
+    };
+
+    VkDescriptorPoolCreateInfo poolInfo{};
+    poolInfo.sType         = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.flags         = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    poolInfo.maxSets       = 16;
+    poolInfo.poolSizeCount = 1;
+    poolInfo.pPoolSizes    = poolSizes;
+
+    if (vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptorPool) != VK_SUCCESS)
+    {
+        throw std::runtime_error("Failed to create ImGui descriptor pool!");
+    }
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr; // Stop Dear ImGui from reading/writing imgui.ini
+    applyTheme();
+
+    ImGui_ImplGlfw_InitForVulkan(window, true);
+
+    VkFormat colorFormats[] = { colorFormat };
+
+    ImGui_ImplVulkan_InitInfo initInfo{};
+    initInfo.Instance       = instance;
+    initInfo.PhysicalDevice = physicalDevice;
+    initInfo.Device         = device;
+    initInfo.QueueFamily    = graphicsFamily;
+    initInfo.Queue          = graphicsQueue;
+    initInfo.DescriptorPool = descriptorPool;
+    initInfo.MinImageCount  = std::max(2u, swapchainImageCount);
+    initInfo.ImageCount     = std::max(2u, swapchainImageCount);
+    initInfo.MSAASamples    = VK_SAMPLE_COUNT_1_BIT;
+
+    initInfo.UseDynamicRendering = true;
+    initInfo.PipelineRenderingCreateInfo.sType                   = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    initInfo.PipelineRenderingCreateInfo.colorAttachmentCount    = 1;
+    initInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats = colorFormats;
+    initInfo.PipelineRenderingCreateInfo.depthAttachmentFormat   = depthFormat;
+
+    if (!ImGui_ImplVulkan_Init(&initInfo))
+    {
+        throw std::runtime_error("Failed to initialize ImGui Vulkan backend!");
+    }
+
+    initialized = true;
+}
+
+UIManager::~UIManager()
+{
+    destroy();
+}
+
+void UIManager::applyTheme()
+{
+    ImGui::StyleColorsDark();
+    ImGuiStyle& s = ImGui::GetStyle();
+
+    s.WindowRounding   = 6.0f;
+    s.ChildRounding    = 4.0f;
+    s.FrameRounding    = 4.0f;
+    s.GrabRounding     = 8.0f;
+    s.PopupRounding    = 4.0f;
+    s.WindowBorderSize = 1.0f;
+    s.FrameBorderSize  = 1.0f;
+    s.WindowPadding    = ImVec2(12.0f, 10.0f);
+    s.ItemSpacing      = ImVec2(8.0f, 6.0f);
+    s.FramePadding     = ImVec2(8.0f, 4.0f);
+
+    const bool lin = useLinearColors;
+    ImVec4* c = s.Colors;
+
+    // Deep midnight-navy palette (distinct from the pitch-black 3D space viewport)
+    c[ImGuiCol_WindowBg]             = makeColor(16,  24,  40,  0.96f, lin);
+    c[ImGuiCol_PopupBg]              = makeColor(18,  27,  45,  0.98f, lin);
+    c[ImGuiCol_MenuBarBg]            = makeColor(13,  20,  34,  1.00f, lin);
+    c[ImGuiCol_Border]               = makeColor(42,  62,  96,  0.95f, lin);
+    c[ImGuiCol_Separator]            = makeColor(42,  62,  96,  0.85f, lin);
+    c[ImGuiCol_FrameBg]              = makeColor(24,  36,  58,  1.00f, lin);
+    c[ImGuiCol_FrameBgHovered]       = makeColor(34,  52,  82,  1.00f, lin);
+    c[ImGuiCol_FrameBgActive]        = makeColor(44,  68,  108, 1.00f, lin);
+    c[ImGuiCol_Button]               = makeColor(24,  38,  62,  1.00f, lin);
+    c[ImGuiCol_ButtonHovered]        = makeColor(38,  60,  96,  1.00f, lin);
+    c[ImGuiCol_ButtonActive]         = makeColor(52,  120, 235, 1.00f, lin);
+    c[ImGuiCol_CheckMark]            = makeColor(255, 255, 255, 1.00f, lin);
+    c[ImGuiCol_SliderGrab]           = makeColor(56,  135, 250, 1.00f, lin);
+    c[ImGuiCol_SliderGrabActive]     = makeColor(90,  165, 255, 1.00f, lin);
+    c[ImGuiCol_Header]               = makeColor(28,  44,  72,  1.00f, lin);
+    c[ImGuiCol_HeaderHovered]        = makeColor(42,  72,  120, 1.00f, lin);
+    c[ImGuiCol_ScrollbarBg]          = makeColor(12,  18,  30,  0.90f, lin);
+    c[ImGuiCol_ScrollbarGrab]        = makeColor(42,  62,  96,  1.00f, lin);
+    c[ImGuiCol_ScrollbarGrabHovered] = makeColor(58,  86,  132, 1.00f, lin);
+    c[ImGuiCol_ScrollbarGrabActive]  = makeColor(74,  112, 170, 1.00f, lin);
+    c[ImGuiCol_Text]                 = makeColor(225, 232, 242, 1.00f, lin);
+    c[ImGuiCol_TextDisabled]         = makeColor(138, 156, 184, 1.00f, lin);
+}
+
+void UIManager::destroy()
+{
+    if (initialized)
+    {
+        ImGui_ImplVulkan_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        initialized = false;
+    }
+
+    if (descriptorPool != VK_NULL_HANDLE)
+    {
+        vkDestroyDescriptorPool(device, descriptorPool, nullptr);
+        descriptorPool = VK_NULL_HANDLE;
+    }
+}
+
+void UIManager::drawUI(UIState& state, float fps)
+{
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float headerH = 34.0f;
+    const float leftW = std::clamp(vp->Size.x * 0.22f, 300.0f, 340.0f);
+
+    // In drawLayersPanel():
+    float labelW = 108.0f;
+    const float bottomH = state.showTimelinePanel ? 98.0f : 0.0f;
+
+    drawHeaderBar(state, fps);
+
+    if (state.showLayersPanel)   drawLayersPanel(state, headerH, bottomH, leftW);
+    if (state.showTimelinePanel) drawTimelinePanel(state, bottomH);
+}
+
+void UIManager::render(VkCommandBuffer commandBuffer)
+{
+    ImGui::Render();
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
+}
+
+bool UIManager::wantsMouse() const
+{
+    return ImGui::GetIO().WantCaptureMouse;
+}
+
+bool UIManager::wantsKeyboard() const
+{
+    return ImGui::GetIO().WantCaptureKeyboard;
+}
+
+// =========================================================================
+// Panel 0: Top Header Bar
+// =========================================================================
+void UIManager::drawHeaderBar(UIState& state, float fps)
+{
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f, 8.0f));
+    if (ImGui::BeginMainMenuBar())
+    {
+        ImGui::TextColored(makeColor(115, 195, 255, 1.0f, useLinearColors), "4D Climate Visualizer");
+        ImGui::SameLine(0.0f, 14.0f);
+        ImGui::TextDisabled("|");
+        ImGui::SameLine(0.0f, 10.0f);
+
+        if (ImGui::BeginMenu("File"))
+        {
+            ImGui::MenuItem("Load Dataset...", nullptr, false, false);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("View"))
+        {
+            ImGui::MenuItem("Layers Panel",      nullptr, &state.showLayersPanel);
+            ImGui::MenuItem("Timeline Controls", nullptr, &state.showTimelinePanel);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Layers"))
+        {
+            if (ImGui::MenuItem("Enable All"))  state.activeLayerMask = 0x1FFu;
+            if (ImGui::MenuItem("Disable All")) state.activeLayerMask = 0x000u;
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Playback"))
+        {
+            if (ImGui::MenuItem(state.isPlaying ? "Pause" : "Play")) state.isPlaying = !state.isPlaying;
+            ImGui::MenuItem("Loop", nullptr, &state.loopPlayback);
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Tools"))
+        {
+            if (ImGui::MenuItem("Reset Camera View")) state.requestResetView = true;
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Help"))
+        {
+            ImGui::MenuItem("4D Climate Visualizer", nullptr, false, false);
+            ImGui::EndMenu();
+        }
+
+        // Right-aligned live FPS readout
+        char fpsText[32];
+        snprintf(fpsText, sizeof(fpsText), "FPS: %.0f", fps);
+        float textW = ImGui::CalcTextSize(fpsText).x;
+        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), ImGui::GetWindowWidth() - textW - 18.0f));
+        ImGui::TextUnformatted(fpsText);
+
+        ImGui::EndMainMenuBar();
+    }
+    ImGui::PopStyleVar();
+}
+
+// =========================================================================
+// Panel 1: Left Layers & Display Settings
+// =========================================================================
+void UIManager::drawLayersPanel(UIState& state, float topY, float bottomH, float leftW)
+{
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float pad = 6.0f;
+    const bool  lin = useLinearColors;
+
+    ImGui::SetNextWindowPos(ImVec2(pad, topY + pad), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(leftW - pad, std::max(100.0f, vp->Size.y - topY - bottomH - pad * 2.0f)), ImGuiCond_Always);
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove
+                           | ImGuiWindowFlags_NoResize
+                           | ImGuiWindowFlags_NoCollapse
+                           | ImGuiWindowFlags_NoTitleBar;
+
+    if (ImGui::Begin("LayersPanel", nullptr, flags))
+    {
+        ImGui::TextColored(makeColor(190, 220, 255, 1.0f, lin), "LAYERS");
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::TextDisabled("Atmospheric Phenomena");
+        ImGui::Spacing();
+
+        struct LayerDef { const char* name; int r, g, b; };
+        static const LayerDef layers[9] = {
+            { "Global Convective Cells",   55,  150, 255 },
+            { "Streamlines (Wind)",        50,  215, 225 },
+            { "Solar Heating",             255, 165, 35  },
+            { "Polar Cooling",             90,  165, 255 },
+            { "Latent Heat Fluxes",        155, 100, 255 },
+            { "Water Vapor Concentration", 75,  145, 220 },
+            { "Condensation Zones",        65,  200, 120 },
+            { "Cloud Formation",           215, 225, 235 },
+            { "Precipitation Events",      115, 185, 255 }
+        };
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        float checkX   = ImGui::GetWindowContentRegionMax().x - 22.0f;
+
+        for (int i = 0; i < 9; i++)
+        {
+            ImVec2 rowPos = ImGui::GetCursorScreenPos();
+            dl->AddCircleFilled(
+                ImVec2(rowPos.x + 5.0f, rowPos.y + 9.0f),
+                4.0f,
+                makeU32(layers[i].r, layers[i].g, layers[i].b, 255, lin)
+            );
+
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 16.0f);
+            ImGui::TextUnformatted(layers[i].name);
+            ImGui::SameLine(checkX);
+
+            bool enabled = (state.activeLayerMask & (1u << i)) != 0;
+            ImGui::PushID(i);
+            ImGui::PushStyleColor(
+                ImGuiCol_FrameBg,
+                enabled ? makeColor(48, 125, 245, 1.0f, lin) : makeColor(20, 28, 42, 1.0f, lin)
+            );
+            if (ImGui::Checkbox("##chk", &enabled))
+            {
+                if (enabled) state.activeLayerMask |=  (1u << i);
+                else         state.activeLayerMask &= ~(1u << i);
+            }
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::TextDisabled("Display Settings");
+        ImGui::Spacing();
+
+        float availW  = ImGui::GetContentRegionAvail().x;
+        float labelW  = 96.0f;
+        float valueW  = 46.0f;
+        float sliderW = std::max(60.0f, availW - labelW - valueW - 12.0f);
+
+        // Particle Size row
+        ImGui::TextUnformatted("Particle Size");
+        ImGui::SameLine(labelW);
+        ImGui::SetNextItemWidth(sliderW);
+        ImGui::SliderFloat("##PartSize", &state.particleSize, 1.0f, 10.0f, "");
+        ImGui::SameLine();
+        ImGui::Text("%.1f px", state.particleSize);
+
+        // Opacity row
+        ImGui::TextUnformatted("Opacity");
+        ImGui::SameLine(labelW);
+        ImGui::SetNextItemWidth(sliderW);
+        ImGui::SliderFloat("##Opacity", &state.opacity, 0.05f, 1.0f, "");
+        ImGui::SameLine();
+        ImGui::Text("%.2f", state.opacity);
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Color Mapping");
+        static const char* colorModes[] = {
+            "Temperature (C)",
+            "Wind Speed (m/s)",
+            "Humidity (g/kg)",
+            "Latent Heat"
+        };
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::Combo("##ColorMap", &state.colorMapMode, colorModes, 4);
+
+        // Scientific Temperature Legend (-60°C -> +60°C)
+        ImGui::Spacing();
+        ImVec2 barPos = ImGui::GetCursorScreenPos();
+        float barW = ImGui::GetContentRegionAvail().x - 22.0f;
+        float barH = 12.0f;
+
+        ImU32 c0 = makeU32(25,  75,  230, 255, lin);
+        ImU32 c1 = makeU32(30,  200, 230, 255, lin);
+        ImU32 c2 = makeU32(240, 215, 70,  255, lin);
+        ImU32 c3 = makeU32(235, 65,  30,  255, lin);
+
+        float seg = barW / 3.0f;
+        dl->AddRectFilledMultiColor(ImVec2(barPos.x,            barPos.y), ImVec2(barPos.x + seg,        barPos.y + barH), c0, c1, c1, c0);
+        dl->AddRectFilledMultiColor(ImVec2(barPos.x + seg,      barPos.y), ImVec2(barPos.x + seg * 2.0f, barPos.y + barH), c1, c2, c2, c1);
+        dl->AddRectFilledMultiColor(ImVec2(barPos.x + seg * 2.0f, barPos.y), ImVec2(barPos.x + barW,     barPos.y + barH), c2, c3, c3, c2);
+
+        ImU32 lblCol = makeU32(150, 165, 190, 255, lin);
+        dl->AddText(ImVec2(barPos.x + barW + 6.0f, barPos.y - 1.0f), lblCol, "C");
+
+        const char* ticks[5] = { "-60", "-30", "0", "30", "60" };
+        for (int t = 0; t < 5; t++)
+        {
+            float frac = static_cast<float>(t) / 4.0f;
+            float tw   = ImGui::CalcTextSize(ticks[t]).x;
+            float tx   = barPos.x + frac * barW - frac * tw;
+            dl->AddText(ImVec2(tx, barPos.y + barH + 3.0f), lblCol, ticks[t]);
+        }
+        ImGui::Dummy(ImVec2(barW + 22.0f, barH + 18.0f));
+
+        // Reset View button pinned near bottom
+        float availY = ImGui::GetContentRegionAvail().y;
+        if (availY > 38.0f) ImGui::Dummy(ImVec2(0.0f, availY - 36.0f));
+        if (ImGui::Button("Reset View", ImVec2(-1.0f, 28.0f)))
+        {
+            state.requestResetView = true;
+        }
+    }
+    ImGui::End();
+}
+
+// =========================================================================
+// Panel 5: Bottom Spatio-Temporal Timeline & Playback Controls
+// =========================================================================
+void UIManager::drawTimelinePanel(UIState& state, float bottomH)
+{
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    const float pad = 6.0f;
+    const bool  lin = useLinearColors;
+    float panelW = vp->Size.x - pad * 2.0f;
+
+    ImGui::SetNextWindowPos(ImVec2(pad, vp->Size.y - bottomH), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(panelW, bottomH - pad), ImGuiCond_Always);
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoMove
+                           | ImGuiWindowFlags_NoResize
+                           | ImGuiWindowFlags_NoCollapse
+                           | ImGuiWindowFlags_NoTitleBar;
+
+    if (ImGui::Begin("TimelinePanel", nullptr, flags))
+    {
+        ImGui::TextColored(makeColor(95, 220, 155, 1.0f, lin), "TIMELINE & PLAYBACK CONTROLS");
+        float tsW = ImGui::CalcTextSize(state.simTimestamp.c_str()).x;
+        ImGui::SameLine(std::max(230.0f, (panelW - tsW) * 0.5f));
+        ImGui::TextUnformatted(state.simTimestamp.c_str());
+
+        ImGui::Spacing();
+
+        // Transport buttons
+        ImVec2 btnSz(32.0f, 26.0f);
+        if (ImGui::Button(state.isPlaying ? "||" : ">", btnSz)) state.isPlaying = !state.isPlaying;
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button("[]", btnSz)) { state.isPlaying = false; state.currentFrame = 0; state.alpha = 0.0f; }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button("|<", btnSz)) { state.currentFrame = 0; state.alpha = 0.0f; }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button("<",  btnSz)) { state.currentFrame = std::max(0, state.currentFrame - 1); state.alpha = 0.0f; }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button(">|", btnSz)) { state.currentFrame = std::min(state.totalFrames - 1, state.currentFrame + 1); state.alpha = 0.0f; }
+
+        // Responsive scrub track
+        ImGui::SameLine(0.0f, 16.0f);
+        float rightControlsW = 148.0f;
+        float trackW = std::max(120.0f, ImGui::GetContentRegionAvail().x - rightControlsW);
+        ImVec2 trackPos = ImGui::GetCursorScreenPos();
+        float trackMidY = trackPos.y + 13.0f;
+
+        ImGui::InvisibleButton("##TimelineTrack", ImVec2(trackW, 30.0f));
+        if (ImGui::IsItemActive())
+        {
+            float rel = std::clamp((ImGui::GetIO().MousePos.x - trackPos.x) / trackW, 0.0f, 1.0f);
+            state.currentFrame = static_cast<int>(rel * static_cast<float>(std::max(1, state.totalFrames - 1)));
+            state.alpha = 0.0f;
+        }
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddLine(ImVec2(trackPos.x, trackMidY), ImVec2(trackPos.x + trackW, trackMidY), makeU32(65, 82, 110, 255, lin), 2.0f);
+
+        const int totalTicks = 24;
+        for (int i = 0; i <= totalTicks; i++)
+        {
+            float tx = trackPos.x + (static_cast<float>(i) / totalTicks) * trackW;
+            float h  = (i % 6 == 0) ? 7.0f : 3.5f;
+            dl->AddLine(ImVec2(tx, trackMidY - h), ImVec2(tx, trackMidY + h), makeU32(85, 105, 135, 220, lin), 1.0f);
+        }
+
+        float progress = (state.totalFrames > 1)
+            ? (static_cast<float>(state.currentFrame) + state.alpha) / static_cast<float>(state.totalFrames - 1)
+            : 0.0f;
+        float knobX = trackPos.x + std::clamp(progress, 0.0f, 1.0f) * trackW;
+        ImU32 accentCol = makeU32(56, 145, 255, 255, lin);
+        dl->AddLine(ImVec2(trackPos.x, trackMidY), ImVec2(knobX, trackMidY), accentCol, 2.5f);
+        dl->AddRectFilled(ImVec2(knobX - 4.0f, trackMidY - 9.0f), ImVec2(knobX + 4.0f, trackMidY + 9.0f), accentCol, 3.0f);
+
+        char startLbl[24], midLbl[32], endLbl[24];
+        snprintf(startLbl, sizeof(startLbl), "Frame 0");
+        snprintf(midLbl,   sizeof(midLbl),   "Frame %d (a=%.2f)", state.currentFrame, state.alpha);
+        snprintf(endLbl,   sizeof(endLbl),   "Frame %d", std::max(0, state.totalFrames - 1));
+
+        ImU32 tickTextCol = makeU32(140, 155, 180, 255, lin);
+        float midW = ImGui::CalcTextSize(midLbl).x;
+        float endW = ImGui::CalcTextSize(endLbl).x;
+        dl->AddText(ImVec2(trackPos.x, trackMidY + 11.0f), tickTextCol, startLbl);
+        dl->AddText(ImVec2(trackPos.x + (trackW - midW) * 0.5f, trackMidY + 11.0f), accentCol, midLbl);
+        dl->AddText(ImVec2(trackPos.x + trackW - endW, trackMidY + 11.0f), tickTextCol, endLbl);
+
+        // Speed selector + Loop toggle
+        ImGui::SameLine(0.0f, 14.0f);
+        static const char* speedLabels[] = { "0.25x", "0.5x", "1x", "2x", "4x" };
+        static const float speedValues[] = { 0.25f, 0.5f, 1.0f, 2.0f, 4.0f };
+        int speedIdx = 2;
+        for (int i = 0; i < 5; i++)
+            if (std::abs(state.playbackSpeed - speedValues[i]) < 0.05f) speedIdx = i;
+
+        ImGui::SetNextItemWidth(62.0f);
+        if (ImGui::Combo("##Speed", &speedIdx, speedLabels, 5))
+        {
+            state.playbackSpeed = speedValues[speedIdx];
+        }
+
+        ImGui::SameLine(0.0f, 6.0f);
+        if (state.loopPlayback) ImGui::PushStyleColor(ImGuiCol_Button, makeColor(48, 125, 245, 1.0f, lin));
+        if (ImGui::Button("Loop", ImVec2(56.0f, 26.0f))) state.loopPlayback = !state.loopPlayback;
+        if (state.loopPlayback) ImGui::PopStyleColor();
+    }
+    ImGui::End();
+}
