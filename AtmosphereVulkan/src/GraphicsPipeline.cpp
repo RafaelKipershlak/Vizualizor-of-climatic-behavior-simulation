@@ -162,14 +162,20 @@ GraphicsPipeline::GraphicsPipeline(VkDevice device, VkFormat colorFormat, VkExte
     //==========================================================
 
     VkPipelineViewportStateCreateInfo viewportState{};
-
-    viewportState.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
-
+    viewportState.sType         = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     viewportState.viewportCount = 1;
-    viewportState.pViewports = &viewport;
+    viewportState.pViewports    = nullptr; // Supplied dynamically every frame
+    viewportState.scissorCount  = 1;
+    viewportState.pScissors     = nullptr; // Supplied dynamically every frame
 
-    viewportState.scissorCount = 1;
-    viewportState.pScissors = &scissor;
+    VkDynamicState dynamicStates[] = {
+    VK_DYNAMIC_STATE_VIEWPORT,
+    VK_DYNAMIC_STATE_SCISSOR
+    };
+    VkPipelineDynamicStateCreateInfo dynamicState{};
+    dynamicState.sType             = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamicState.dynamicStateCount = 2;
+    dynamicState.pDynamicStates    = dynamicStates;
 
     //==========================================================
     // rasterization, we answer Which locations on the screen are inside this triangle?
@@ -305,7 +311,8 @@ GraphicsPipeline::GraphicsPipeline(VkDevice device, VkFormat colorFormat, VkExte
     graphicsPipelineInfo.pMultisampleState = &multisampling;
     graphicsPipelineInfo.pColorBlendState = &colorBlending;
     graphicsPipelineInfo.pDepthStencilState = &depthStencil;
-
+    graphicsPipelineInfo.pDynamicState = &dynamicState;
+    
     graphicsPipelineInfo.layout = pipelineLayout;
     graphicsPipelineInfo.renderPass = VK_NULL_HANDLE;
     graphicsPipelineInfo.subpass = 0;
