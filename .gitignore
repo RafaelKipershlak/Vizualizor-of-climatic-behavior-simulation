@@ -24,6 +24,8 @@
 *.dll
 *.dylib
 *.lib
+*.dat
+*.bin
 
 # IDE settings
 **/.vscode/
@@ -32,3 +34,4 @@
 
 # Simulation datasets
 **/data/
+
