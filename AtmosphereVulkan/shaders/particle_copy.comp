@@ -3,26 +3,11 @@
 
 struct Particle
 {
-    int ix;
-    int iy;
-    int iz;
-    float qLiquid;
-
-    vec3 velocity;
-    float temperature;
-
-    float dropSize;
+    vec3 position;           // Offset 0:  12 bytes
+    float temperature;       // Offset 12: 4 bytes
+    vec3 velocity;           // Offset 16: 12 bytes
+    uint packedAttributes;   // Offset 28: 4 bytes
 };
-
-// Give the shader access to buffers A and B
-
-// std430: Defines how structures and arrays are laid out in GPU memory.
-// set = 0: Uses descriptor set zero, which is the set your pipeline binds.
-// binding = 0: Connects to bufferA.
-// binding = 1: Connects to bufferB.
-// readonly: The shader can read this buffer but cannot write to it.
-// writeonly: The shader can write to this buffer but cannot read from it.
-// particlesA[]: An array whose size is determined by the descriptor's buffer range.
 
 layout(std430, set = 0, binding = 0) readonly buffer PreviousParticles
 {
@@ -34,15 +19,13 @@ layout(std430, set = 0, binding = 1) writeonly buffer CurrentParticles
     Particle particlesB[];
 };
 
-// each workgroup contains 64 invocations along the X dimension.
 layout(local_size_x = 64) in;
 
-// invocation 0 copies particle 0, invocation 1 copies particle 1, and so on.
 void main()
 {
-    uint i = gl_GlobalInvocationID.x; // gives each invocation its global index.
+    uint i = gl_GlobalInvocationID.x;
 
-    if (i >= particlesA.length())
+    if (i >= uint(particlesA.length()))
         return;
 
     particlesB[i] = particlesA[i];

@@ -19,7 +19,7 @@
 #include "Camera.h"
 #include "Texture.h"
 #include <cmath>
-#include "ParticleConverter.h"
+#include "CoarseWaterConverter.h"
 #include "MmapStreamer.h"
 #include <cstring>
 #include <stdexcept>
@@ -102,23 +102,6 @@ static int MAX_FRAMES_IN_FLIGHT = 2;
 
 void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 {
-    ParticleConverter converter;
-
-    bool success = converter.convert(
-        "data/coarse_water_000041.dat",
-        "data/coarse_water_000041.bin"
-    );
-
-    if (!success)
-    {
-        std::cout << "Conversion test failed!\n";
-        return;
-    }
-    else
-    {
-        std::cout << "File opening test passed!\n";
-    }
-
     VkDevice device = vkSetup->getDevice();
     VkPhysicalDevice physicalDevice = vkSetup->getPhysicalDevice();
 
@@ -477,69 +460,85 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     vkQueueWaitIdle(vkSetup->getGraphicsQueue());
 
+
     // ============================================
-    // Step A — Map and validate the file
+    // Step A — Map and validate the particle frame
     // ============================================
-    constexpr uint32_t PARTICLE_FILE_MAGIC = 0x50415254;
-    constexpr uint32_t PARTICLE_FILE_VERSION = 1;
+
+    constexpr uint32_t FRAME_FILE_MAGIC = 0x434C494D; // "CLIM"
+    constexpr uint32_t FRAME_FILE_VERSION = 1;
 
     MmapStreamer particleStreamer;
 
-    if (!particleStreamer.open("data/coarse_water_000041.bin"))
+    if (!particleStreamer.open("data/frame_000000.bin"))
     {
-        throw std::runtime_error("Failed to map particle file!");
+        throw std::runtime_error("Failed to map particle frame!");
+    }
+
+    // First, make sure the file is large enough to contain its header.
+    if (particleStreamer.size() < sizeof(FrameHeader))
+    {
+        throw std::runtime_error("Particle frame is too small!");
     }
 
     // Copy the header into a properly aligned local object.
-    ParticleFileHeader fileHeader{};
-
-    if (particleStreamer.size() < sizeof(ParticleFileHeader))
-    {
-        throw std::runtime_error("Particle file is too small!");
-    }
+    FrameHeader frameHeader{};
 
     std::memcpy(
-        &fileHeader,
+        &frameHeader,
         particleStreamer.data(),
-        sizeof(ParticleFileHeader)
+        sizeof(FrameHeader)
     );
 
     // Validate the header.
-    if (fileHeader.magic != PARTICLE_FILE_MAGIC)
+    if (frameHeader.magicNumber != FRAME_FILE_MAGIC)
     {
-        throw std::runtime_error("Invalid particle file magic!");
+        throw std::runtime_error("Invalid particle frame magic!");
     }
 
-    if (fileHeader.version != PARTICLE_FILE_VERSION)
+    if (frameHeader.version != FRAME_FILE_VERSION)
     {
-        throw std::runtime_error("Unsupported particle file version!");
+        throw std::runtime_error("Unsupported particle frame version!");
     }
 
-    if (fileHeader.particleCount == 0)
+    if (frameHeader.particleCount == 0)
     {
-        throw std::runtime_error("Particle file contains no particles!");
+        throw std::runtime_error("Particle frame contains no particles!");
     }
 
+    // Calculate the expected particle payload size.
     VkDeviceSize particleDataSize =
-        static_cast<VkDeviceSize>(fileHeader.particleCount) * sizeof(Particle);
+        static_cast<VkDeviceSize>(frameHeader.particleCount) * sizeof(Particle);
 
+    // The payload starts immediately after the 48-byte header.
     VkDeviceSize expectedFileSize =
-        sizeof(ParticleFileHeader) + particleDataSize;
+        sizeof(FrameHeader) + particleDataSize;
 
+    // Verify that the actual file size matches the header.
     if (particleStreamer.size() != expectedFileSize)
     {
-        throw std::runtime_error("Particle file size does not match its header!");
+        throw std::runtime_error(
+            "Particle frame size does not match its header!"
+        );
     }
 
-    std::cout << "Particle frame: " << fileHeader.frame << '\n';
-    std::cout << "Particle count: " << fileHeader.particleCount << '\n';
-    std::cout << "Particle data size: " << particleDataSize << " bytes\n";
+    std::cout << "Particle frame timestamp: "
+        << frameHeader.timestampUnix << '\n';
 
-    // Get the address of the particle payload.
-    // We treat it as bytes here, not as a Particle pointer.
+    std::cout << "Particle count: "
+        << frameHeader.particleCount << '\n';
+
+    std::cout << "Particle data size: "
+        << particleDataSize << " bytes\n";
+
+    std::cout << "Total file size: "
+        << expectedFileSize << " bytes\n";
+
+    // Get the beginning of the particle payload.
+    // Skip the 48-byte FrameHeader.
     const char* particleData =
         static_cast<const char*>(particleStreamer.data())
-        + sizeof(ParticleFileHeader);
+        + sizeof(FrameHeader);
 
     //==========================================
     // Step B — Create the two buffers
@@ -569,7 +568,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         device,
         physicalDevice,
         particleDataSize,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         MemoryType::GpuOnly
     );
 
@@ -678,8 +677,35 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     std::cout << "Particle upload completed successfully!\n";
 
+    const Particle* originalParticles =
+        reinterpret_cast<const Particle*>(particleData);
+
+    std::cout << "\n=== Original CPU Particle ===\n";
+
+    for (uint32_t i = 0; i < frameHeader.particleCount; i++)
+    {
+        std::cout << "Particle " << i << '\n';
+
+        std::cout << "Position: "
+            << originalParticles[i].position[0] << ", "
+            << originalParticles[i].position[1] << ", "
+            << originalParticles[i].position[2] << '\n';
+
+        std::cout << "Temperature: "
+            << originalParticles[i].temperature << '\n';
+
+        std::cout << "Velocity: "
+            << originalParticles[i].velocity[0] << ", "
+            << originalParticles[i].velocity[1] << ", "
+            << originalParticles[i].velocity[2] << '\n';
+
+        std::cout << "Packed attributes: 0x"
+            << std::hex << originalParticles[i].packedAttributes
+            << std::dec << '\n';
+    }
+
     // We no longer need the mapped file.
-    particleStreamer.close();
+    //particleStreamer.close();
 
     // for testing, get the data back to check if its ok
    // --------------------------------------------------------------
@@ -694,7 +720,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
 
     // Use the actual number from ParticleFileHeader.
-    uint32_t particleCount = fileHeader.particleCount;
+    uint32_t particleCount = frameHeader.particleCount;
 
     uint32_t groupX = (particleCount + 63) / 64;
 
@@ -801,25 +827,41 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         std::cout << "\nParticle " << i << '\n';
 
         std::cout << "Position: "
-            << particles[i].ix << ", "
-            << particles[i].iy << ", "
-            << particles[i].iz << '\n';
+            << particles[i].position[0] << ", "
+            << particles[i].position[1] << ", "
+            << particles[i].position[2] << '\n';
 
-        std::cout << "qLiquid: "
-            << particles[i].qLiquid << '\n';
+        std::cout << "Temperature: "
+            << particles[i].temperature << '\n';
 
         std::cout << "Velocity: "
             << particles[i].velocity[0] << ", "
             << particles[i].velocity[1] << ", "
             << particles[i].velocity[2] << '\n';
 
-        std::cout << "Temperature: "
-            << particles[i].temperature << '\n';
-
-        std::cout << "Drop size: "
-            << particles[i].dropSize << '\n';
+        std::cout << "Packed attributes: 0x"
+            << std::hex << particles[i].packedAttributes
+            << std::dec << '\n';
     }
 
+    std::cout << "\n=== Comparison ===\n";
+
+    for (uint32_t i = 0; i < particleCount; i++)
+    {
+        bool identical =
+            std::memcmp(
+                &originalParticles[i],
+                &particles[i],
+                sizeof(Particle)
+            ) == 0;
+
+        std::cout << "Particle " << i << ": "
+            << (identical ? "IDENTICAL" : "DIFFERENT")
+            << '\n';
+    }
+
+    // We no longer need the mapped file.
+    particleStreamer.close();
     // Unmap after printing.
     vkUnmapMemory(device, readbackBuffer.getMemory());
 

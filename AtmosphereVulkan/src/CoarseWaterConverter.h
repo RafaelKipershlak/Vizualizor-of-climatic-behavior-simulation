@@ -2,7 +2,7 @@
 
 #include <string>
 
-class ParticleConverter
+class CoarseWaterConverter
 {
 public:
     bool convert(const std::string& inputPath, const std::string& outputPath);

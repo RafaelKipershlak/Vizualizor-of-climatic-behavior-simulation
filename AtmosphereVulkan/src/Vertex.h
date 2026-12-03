@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vulkan/vulkan.h>
 #include "Camera.h"
+#include "ParticleFormat.h"
 
 struct Vertex
 {
@@ -86,25 +87,9 @@ struct EarthVertex
 };
 
 // =========================================================================
-// 2. FrameHeader (48-byte binary header at the start of each .bin frame)
+// 3. CoarseWater (Strictly 48-byte std430 layout for coarse-water data .bin mmap & GPU SSBOs)
 // =========================================================================
-struct FrameHeader
-{
-    uint32_t magicNumber = 0x434C494D; // "CLIM" file signature
-    uint32_t version = 1;
-    uint64_t timestampUnix = 0;        // Simulation timestamp (seconds)
-    uint32_t particleCount = 0;        // Up to 5,000,000
-    uint32_t gridCellCount = 0;        // Number of spatial partition cells
-    float    minTemp = 0.0f;           // Dataset metadata for UI normalization
-    float    maxTemp = 0.0f;
-    uint32_t reserved[4]{};            // Pads header to 48 bytes (multiple of 16)
-};
-static_assert(sizeof(FrameHeader) == 48, "FrameHeader must be 48 bytes to keep Particle[0] 16-byte aligned.");
-
-// =========================================================================
-// 3. Particle (Strictly 32-byte std430 layout for .bin mmap & GPU SSBOs)
-// =========================================================================
-struct alignas(16) Particle
+struct alignas(16) CoarseWater
 {
     // 16 bytes
     int32_t ix;
@@ -121,16 +106,16 @@ struct alignas(16) Particle
     //float reserved[3];
 };
 
-static_assert(sizeof(Particle) == 48);
-static_assert(alignof(Particle) == 16);
+static_assert(sizeof(CoarseWater) == 48);
+static_assert(alignof(CoarseWater) == 16);
+static_assert(offsetof(CoarseWater, iy) == 4);
+static_assert(offsetof(CoarseWater, iz) == 8);
+static_assert(offsetof(CoarseWater, qLiquid) == 12);
+static_assert(offsetof(CoarseWater, velocity) == 16);
+static_assert(offsetof(CoarseWater, temperature) == 28);
+static_assert(offsetof(CoarseWater, dropSize) == 32);
 
-static_assert(offsetof(Particle, ix) == 0);
-static_assert(offsetof(Particle, qLiquid) == 12);
-static_assert(offsetof(Particle, velocity) == 16);
-static_assert(offsetof(Particle, temperature) == 28);
-static_assert(offsetof(Particle, dropSize) == 32);
-
-struct alignas(16) ParticleFileHeader
+struct alignas(16) CoarseWaterFileHeader
 {
     uint32_t magic;
     uint32_t version;
@@ -141,7 +126,7 @@ struct alignas(16) ParticleFileHeader
     float gridStep;
 };
 
-static_assert(sizeof(ParticleFileHeader) == 32);
+static_assert(sizeof(CoarseWaterFileHeader) == 32);
 
 // =========================================================================
 // 4. ComputeOutputMeta (Indirect Draw Command + Live Viewport Histograms)

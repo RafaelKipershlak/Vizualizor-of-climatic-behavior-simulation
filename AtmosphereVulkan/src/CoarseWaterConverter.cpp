@@ -1,5 +1,5 @@
 
-#include "ParticleConverter.h"
+#include "CoarseWaterConverter.h"
 #include "Vertex.h"
 
 #include <fstream>
@@ -9,9 +9,9 @@
 #include <cstdint>
 #include <vector>
 
-constexpr uint32_t PARTICLE_FILE_MAGIC = 0x50415254;
+constexpr uint32_t COARSE_WATER_FILE_MAGIC = 0x50415254;
 
-bool ParticleConverter::convert(
+bool CoarseWaterConverter::convert(
     const std::string& inputPath,
     const std::string& outputPath)
 {
@@ -43,7 +43,7 @@ bool ParticleConverter::convert(
 
     frameStream >> marker >> datasetName >> frameText >> timeText;
 
-    ParticleFileHeader header{};
+    CoarseWaterFileHeader header{};
 
     header.version = 1;
 
@@ -65,7 +65,7 @@ bool ParticleConverter::convert(
     std::cout << "Time: " << header.time << '\n';
     std::cout << "Grid step: " << header.gridStep << '\n';
 
-    std::vector<Particle> particles;//Stores all the particles we read from the file.
+    std::vector<CoarseWater> particles;//Stores all the particles we read from the file.
 
     //Reads the file one line at a time until there are no more lines.
     while (std::getline(inputFile, line)) 
@@ -76,7 +76,7 @@ bool ParticleConverter::convert(
 
         std::istringstream particleStream(line);
 
-        Particle particle{}; 
+        CoarseWater particle{};
 
         //Extracts the nine values from the text row and places them into the corresponding struct members.
         if (!(particleStream
@@ -99,7 +99,7 @@ bool ParticleConverter::convert(
 
     header.particleCount = static_cast<uint32_t>(particles.size());
 
-    header.magic = PARTICLE_FILE_MAGIC;
+    header.magic = COARSE_WATER_FILE_MAGIC;
     header.version = 1;
     header.particleCount = static_cast<uint32_t>(particles.size());
 
@@ -119,13 +119,13 @@ bool ParticleConverter::convert(
     // Write header
     outputFile.write(
         reinterpret_cast<const char*>(&header),
-        sizeof(ParticleFileHeader)
+        sizeof(CoarseWaterFileHeader)
     );
 
     // Write all particle records
     outputFile.write(
         reinterpret_cast<const char*>(particles.data()),
-        particles.size() * sizeof(Particle)
+        particles.size() * sizeof(CoarseWater)
     );
 
     if (!outputFile.good())
