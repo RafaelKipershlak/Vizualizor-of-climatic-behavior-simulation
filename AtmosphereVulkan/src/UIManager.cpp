@@ -515,9 +515,14 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
         }
 
         ImGui::SameLine(0.0f, 6.0f);
-        if (state.loopPlayback) ImGui::PushStyleColor(ImGuiCol_Button, makeColor(48, 125, 245, 1.0f, lin));
-        if (ImGui::Button("Loop", ImVec2(56.0f, 26.0f))) state.loopPlayback = !state.loopPlayback;
-        if (state.loopPlayback) ImGui::PopStyleColor();
+        const bool wasLooping = state.loopPlayback;
+        if (wasLooping) 
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.90f, 1.0f));
+        
+        if (ImGui::Button("Loop", ImVec2(56.0f, 26.0f)))
+            state.loopPlayback = !state.loopPlayback;
+        if (wasLooping)
+            ImGui::PopStyleColor();
     }
     ImGui::End();
 }
