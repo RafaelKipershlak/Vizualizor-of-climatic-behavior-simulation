@@ -1,4 +1,3 @@
-
 #include "CoarseWaterConverter.h"
 #include "Vertex.h"
 

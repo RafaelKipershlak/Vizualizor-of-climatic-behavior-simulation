@@ -24,6 +24,7 @@
 #include "MmapStreamer.h"
 #include <cstring>
 #include <stdexcept>
+#include "ParticleFormat.h"
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -98,7 +99,7 @@ std::vector<uint32_t> generateSphereIndices(
 
     return indices;
 }
-
+/*
 std::vector<Particle> generateTestParticles(uint32_t count, float earthRadius)
 {
     std::vector<Particle> particles;
@@ -136,6 +137,7 @@ std::vector<Particle> generateTestParticles(uint32_t count, float earthRadius)
 
     return particles;
 }
+    */
 
 std::vector<Particle> loadParticlesFromBin(const std::string& filepath)
 {
@@ -232,10 +234,10 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     std::vector<VkVertexInputAttributeDescription> attributes(earthAttrs.begin(), earthAttrs.end());
 
     std::vector<VkVertexInputBindingDescription> particleBindings = {
-        Particle::getBindingDescription()
+        EarthVertex::getBindingDescription()
     };
 
-    auto particleAttrs = Particle::getAttributeDescriptions();
+    auto particleAttrs = EarthVertex::getAttributeDescriptions();
     std::vector<VkVertexInputAttributeDescription> particleAttributes(
         particleAttrs.begin(),
         particleAttrs.end()
@@ -919,20 +921,13 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     // Temporary CPU readback test
     // ==========================================
 
-    void* mappedReadback = nullptr;
+    void* mappedReadback = readbackBuffer.getMappedPtr();
 
-    VkResult mapResult = vkMapMemory(
-        device,
-        readbackBuffer.getMemory(),
-        0,
-        VK_WHOLE_SIZE,
-        0,
-        &mappedReadback
-    );
+    
 
-    if (mapResult != VK_SUCCESS)
+    if (mappedReadback == nullptr)
     {
-        throw std::runtime_error("Failed to map readback memory!");
+        throw std::runtime_error("Readback buffer is not mapped!");
     }
 
     // Invalidate cached memory before CPU reads GPU-written data.
@@ -950,12 +945,11 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     if (invalidateResult != VK_SUCCESS)
     {
-        vkUnmapMemory(device, readbackBuffer.getMemory());
         throw std::runtime_error("Failed to invalidate readback memory!");
     }
 
     // Interpret the memory as an array of particles.
-    const Particle* particles =
+    const Particle* particles_readback =
         static_cast<const Particle*>(mappedReadback);
 
     for (uint32_t i = 0; i < particleCount; i++)
@@ -963,20 +957,20 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         std::cout << "\nParticle " << i << '\n';
 
         std::cout << "Position: "
-            << particles[i].position[0] << ", "
-            << particles[i].position[1] << ", "
-            << particles[i].position[2] << '\n';
+            << particles_readback[i].position[0] << ", "
+            << particles_readback[i].position[1] << ", "
+            << particles_readback[i].position[2] << '\n';
 
         std::cout << "Temperature: "
-            << particles[i].temperature << '\n';
+            << particles_readback[i].temperature << '\n';
 
         std::cout << "Velocity: "
-            << particles[i].velocity[0] << ", "
-            << particles[i].velocity[1] << ", "
-            << particles[i].velocity[2] << '\n';
+            << particles_readback[i].velocity[0] << ", "
+            << particles_readback[i].velocity[1] << ", "
+            << particles_readback[i].velocity[2] << '\n';
 
         std::cout << "Packed attributes: 0x"
-            << std::hex << particles[i].packedAttributes
+            << std::hex << particles_readback[i].packedAttributes
             << std::dec << '\n';
     }
 
@@ -987,7 +981,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         bool identical =
             std::memcmp(
                 &originalParticles[i],
-                &particles[i],
+                &particles_readback[i],
                 sizeof(Particle)
             ) == 0;
 
@@ -999,7 +993,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     // We no longer need the mapped file.
     particleStreamer.close();
     // Unmap after printing.
-    vkUnmapMemory(device, readbackBuffer.getMemory());
+   
 
     // ===========================================================================
     // start rendering 

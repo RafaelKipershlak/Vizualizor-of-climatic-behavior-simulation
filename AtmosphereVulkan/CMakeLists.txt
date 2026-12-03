@@ -63,6 +63,11 @@ set(PROJECT_SOURCES
     src/Camera.h
     src/Texture.cpp
     src/Texture.h
+    src/ParticleFormat.h
+    src/MmapStreamer.h
+    src/MmapStreamer.cpp
+    src/CoarseWaterConverter.h
+    src/CoarseWaterConverter.cpp
 )
 
 add_executable(ClimateVisualizer ${PROJECT_SOURCES})
