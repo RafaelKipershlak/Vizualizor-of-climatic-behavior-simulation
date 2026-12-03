@@ -75,6 +75,7 @@ UIManager::UIManager(
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr; // Stop Dear ImGui from reading/writing imgui.ini
     applyTheme();
 
     ImGui_ImplGlfw_InitForVulkan(window, true);
