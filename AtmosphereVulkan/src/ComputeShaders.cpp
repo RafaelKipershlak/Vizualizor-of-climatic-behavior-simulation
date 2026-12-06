@@ -30,27 +30,49 @@ std::vector<char> readFile(const std::string& filename)
 
 ComputeShaders::ComputeShaders(
     VkDevice device,
-    const std::vector<const VulkanBuffer*>& bufferPtrs,
-    const std::string& spvFileName)
-    : device(device)
+    const std::vector<const VulkanBuffer*>& buffers,
+    const std::string& spvFileName
+): device(device)
 {
-    const uint32_t descriptorCount = static_cast<uint32_t>(bufferPtrs.size());
+    // --------------------------------------------------
+    // 1. Validate input buffers
+    // --------------------------------------------------
 
-    if (descriptorCount == 0)
+    // particle_copy.comp requires exactly two buffers:
+    // binding 0 = input
+    // binding 1 = output
+
+    if (buffers.size() != 2)
     {
-        throw std::invalid_argument("Buffer array cannot be empty.");
+        std::cout << "\033[31mCopy compute shader requires exactly two buffers.\n";
+        throw std::invalid_argument(
+            "Copy compute shader requires exactly two buffers."
+        );
     }
 
-    // creating descriptor pool
+    for (const VulkanBuffer* buffer : buffers)
+    {
+        if (buffer == nullptr ||
+            buffer->getBuffer() == VK_NULL_HANDLE ||
+            buffer->getSize() == 0)
+        {
+            throw std::invalid_argument("Invalid compute buffer.");
+        }
+    }
+
+    // --------------------------------------------------
+    // 2. Create descriptor pool
+    // --------------------------------------------------
+
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = descriptorCount; // number of descreptors (3 STORAGE_BUFFER descriptors in this case)
+    poolSize.descriptorCount = 2;
 
     VkDescriptorPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.maxSets = 1;
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
-    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 
     VkResult result = vkCreateDescriptorPool(
         device,
@@ -60,29 +82,27 @@ ComputeShaders::ComputeShaders(
     );
 
     if (result != VK_SUCCESS)
-    {
-        throw std::runtime_error("Failed to create Descriptor Pool.\n");
-    }
-    std::cout << "Descriptor Pool created successfully\n";
+        throw std::runtime_error("Failed to create copy descriptor pool.");
 
-    // 2. Create dynamic list of descriptor set layout bindings
-    std::vector<VkDescriptorSetLayoutBinding> bindings(descriptorCount);
+    // --------------------------------------------------
+    // 3. Create descriptor set layout
+    // --------------------------------------------------
 
-    for (uint32_t i = 0; i < descriptorCount; ++i)
+    VkDescriptorSetLayoutBinding bindings[2]{};
+
+    for (uint32_t i = 0; i < 2; ++i)
     {
         bindings[i].binding = i;
-        bindings[i].descriptorCount = 1;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
         bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         bindings[i].pImmutableSamplers = nullptr;
     }
 
-    // create descriptor set layout
-
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
-    layoutInfo.bindingCount = descriptorCount; // bindings number
-    layoutInfo.pBindings = bindings.data();
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layoutInfo.bindingCount = 2;
+    layoutInfo.pBindings = bindings;
 
     result = vkCreateDescriptorSetLayout(
         device,
@@ -92,61 +112,69 @@ ComputeShaders::ComputeShaders(
     );
 
     if (result != VK_SUCCESS)
-    {
-        throw std::runtime_error("Failed to create Descriptor Set Layout.\n");
-    }
-    std::cout << "Descriptor Set layout created successfully\n";
+        throw std::runtime_error("Failed to create copy descriptor layout.");
 
-    // allocate (create) descriptor set
+    // --------------------------------------------------
+    // 4. Allocate one descriptor set
+    // --------------------------------------------------
+
     VkDescriptorSetAllocateInfo setInfo{};
+    setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
     setInfo.descriptorPool = descriptorPool;
     setInfo.descriptorSetCount = 1;
     setInfo.pSetLayouts = &descriptorSetLayout;
-    setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
 
     result = vkAllocateDescriptorSets(
         device,
         &setInfo,
-        &descriptorSet
+        &descriptorSets[0]
     );
 
     if (result != VK_SUCCESS)
-    {
-        throw std::runtime_error("Failed to allocate Descriptor Set.");
-    }
-    std::cout << "Descriptor Set created successfully\n";
+        throw std::runtime_error("Failed to allocate copy descriptor set.");
 
-    //update descriptor set
-    std::vector<VkDescriptorBufferInfo> bufferInfos(descriptorCount);
-    std::vector<VkWriteDescriptorSet> writes(descriptorCount);
-    
-    for (size_t i = 0; i < descriptorCount; i++)
-    {
-        bufferInfos[i].buffer = bufferPtrs[i]->getBuffer();;   // Handle to the actual VkBuffer on the GPU
-        bufferInfos[i].offset = 0;                          // Start reading/writing from byte offset 0
-        bufferInfos[i].range = bufferPtrs[i]->getSize();      // How many bytes the shader is allowed to access
+    // --------------------------------------------------
+    // 5. Update descriptor set
+    // --------------------------------------------------
 
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;       // Required sType
-        writes[i].dstSet = descriptorSet;                               // Target VkDescriptorSet handle
-        writes[i].dstBinding = static_cast<uint32_t>(i);                // Targets layout(set = X, binding = 0)
-        writes[i].descriptorCount = 1;                                  // Number of descriptors to update
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;   // Type of resource being written
-        writes[i].pBufferInfo = &bufferInfos[i];                        // Safe: vector lives until after vkUpdateDescriptorSets
+    VkDescriptorBufferInfo bufferInfos[2]{};
+    VkWriteDescriptorSet writes[2]{};
+
+    for (uint32_t i = 0; i < 2; ++i)
+    {
+        bufferInfos[i].buffer = buffers[i]->getBuffer();
+        bufferInfos[i].offset = 0;
+        bufferInfos[i].range = buffers[i]->getSize();
+
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = descriptorSets[0];
+        writes[i].dstBinding = i;
+        writes[i].dstArrayElement = 0;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &bufferInfos[i];
     }
 
     vkUpdateDescriptorSets(
         device,
-        descriptorCount,
-        writes.data(),
+        2,
+        writes,
         0,
         nullptr
     );
 
-    // create pipe line layout
+    // --------------------------------------------------
+    // 6. Create pipeline layout
+    // --------------------------------------------------
+
+    // The copy shader has no push constants.
+
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
-    pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout;
-    pipelineLayoutInfo.setLayoutCount = 1;
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipelineLayoutInfo.setLayoutCount = 1;
+    pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout;
+    pipelineLayoutInfo.pushConstantRangeCount = 0;
+    pipelineLayoutInfo.pPushConstantRanges = nullptr;
 
     result = vkCreatePipelineLayout(
         device,
@@ -156,21 +184,28 @@ ComputeShaders::ComputeShaders(
     );
 
     if (result != VK_SUCCESS)
-    {
-        throw std::runtime_error("Failed to create Pipeline Layout.\n");
-    }
+        throw std::runtime_error("Failed to create copy pipeline layout.");
 
-    std::cout << "Pipeline Layout created successfully\n";
+    // --------------------------------------------------
+    // 7. Load shader
+    // --------------------------------------------------
 
-    // create shader module
     auto shaderCode = readFile(spvFileName);
 
-    VkShaderModuleCreateInfo shaderModuleInfo{};
-    shaderModuleInfo.codeSize = shaderCode.size();
-    shaderModuleInfo.pCode = reinterpret_cast<const uint32_t*>(shaderCode.data());
-    shaderModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    if (shaderCode.empty() ||
+        shaderCode.size() % sizeof(uint32_t) != 0)
+    {
+        throw std::runtime_error("Invalid copy SPIR-V shader file.");
+    }
 
-    VkShaderModule shaderModule{ VK_NULL_HANDLE };
+    VkShaderModuleCreateInfo shaderModuleInfo{};
+    shaderModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shaderModuleInfo.codeSize = shaderCode.size();
+    shaderModuleInfo.pCode =
+        reinterpret_cast<const uint32_t*>(shaderCode.data());
+
+    VkShaderModule shaderModule = VK_NULL_HANDLE;
+
     result = vkCreateShaderModule(
         device,
         &shaderModuleInfo,
@@ -179,24 +214,24 @@ ComputeShaders::ComputeShaders(
     );
 
     if (result != VK_SUCCESS)
-    {
-        throw std::runtime_error("Failed to create Shader Module.\n");
-    }
+        throw std::runtime_error("Failed to create copy shader module.");
 
-    std::cout << "Shader Module created successfully\n";
+    // --------------------------------------------------
+    // 8. Create compute pipeline
+    // --------------------------------------------------
 
-
-    // create compute pipeline
     VkPipelineShaderStageCreateInfo shaderStageInfo{};
-    shaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    shaderStageInfo.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     shaderStageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     shaderStageInfo.module = shaderModule;
     shaderStageInfo.pName = "main";
 
     VkComputePipelineCreateInfo computePipelineInfo{};
+    computePipelineInfo.sType =
+        VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     computePipelineInfo.layout = pipeLineLayout;
     computePipelineInfo.stage = shaderStageInfo;
-    computePipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
 
     result = vkCreateComputePipelines(
         device,
@@ -207,16 +242,235 @@ ComputeShaders::ComputeShaders(
         &pipeLine
     );
 
-    // Cleanup shader module immediately after pipeline creation
     vkDestroyShaderModule(device, shaderModule, nullptr);
 
     if (result != VK_SUCCESS)
+        throw std::runtime_error("Failed to create copy compute pipeline.");
+
+    std::cout << "Copy Compute Pipeline created successfully\n";
+}
+
+
+ComputeShaders::ComputeShaders(
+    VkDevice device,
+    const VulkanBuffer& bufferA,
+    const VulkanBuffer& bufferB,
+    const VulkanBuffer& bufferC,
+    const VulkanBuffer& renderQueue,
+    const std::string& spvFileName) : device(device)
+{
+    // --------------------------------------------------
+    // 1. Prepare the three buffer combinations
+    // --------------------------------------------------
+    
+    const VulkanBuffer* bufferCombinations[3][3] =
     {
-        throw std::runtime_error("Failed to create Compute Pipeline.\n");
+        { &bufferA, &bufferB, &renderQueue },
+        { &bufferB, &bufferC, &renderQueue },
+        { &bufferC, &bufferA, &renderQueue }
+    };
+
+    // --------------------------------------------------
+    // 2. Create descriptor pool
+    // --------------------------------------------------
+
+    VkDescriptorPoolSize poolSize{};
+    poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    poolSize.descriptorCount = 9; // 3 bindings x 3 descriptor sets
+
+    VkDescriptorPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = 3;
+    poolInfo.poolSizeCount = 1;
+    poolInfo.pPoolSizes = &poolSize;
+
+    VkResult result = vkCreateDescriptorPool(
+        device,
+        &poolInfo,
+        nullptr,
+        &descriptorPool
+    );
+
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Failed to create descriptor pool.");
+    
+    // --------------------------------------------------
+    // 3. Create descriptor set layout
+    // --------------------------------------------------
+    
+    VkDescriptorSetLayoutBinding bindings[3]{};
+
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[i].pImmutableSamplers = nullptr;
     }
 
-    std::cout << "Compute Pipeline created successfully\n";
+    VkDescriptorSetLayoutCreateInfo layoutInfo{};
+    layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    layoutInfo.bindingCount = 3;
+    layoutInfo.pBindings = bindings;
 
+    result = vkCreateDescriptorSetLayout(
+        device,
+        &layoutInfo,
+        nullptr,
+        &descriptorSetLayout
+    );
+
+
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Failed to create descriptor set layout.");
+
+    // --------------------------------------------------
+    // 4. Allocate three descriptor sets
+    // --------------------------------------------------
+
+    VkDescriptorSetLayout layouts[3] =
+    {
+        descriptorSetLayout,
+        descriptorSetLayout,
+        descriptorSetLayout
+    };
+
+    VkDescriptorSetAllocateInfo setInfo{};
+    setInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    setInfo.descriptorPool = descriptorPool;
+    setInfo.descriptorSetCount = 3;
+    setInfo.pSetLayouts = layouts;
+
+    result = vkAllocateDescriptorSets(
+        device,
+        &setInfo,
+        descriptorSets
+    );
+
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Failed to allocate descriptor sets.");
+
+    // --------------------------------------------------
+    // 5. Update all three descriptor sets
+    // --------------------------------------------------
+
+    VkDescriptorBufferInfo bufferInfos[3][3]{};
+    VkWriteDescriptorSet writes[9]{};
+
+    uint32_t writeIndex = 0;
+
+    for (uint32_t setIndex = 0; setIndex < 3; ++setIndex)
+    {
+        for (uint32_t binding = 0; binding < 3; ++binding)
+        {
+            const VulkanBuffer& buffer =
+                *bufferCombinations[setIndex][binding];
+
+            bufferInfos[setIndex][binding].buffer = buffer.getBuffer();
+            bufferInfos[setIndex][binding].offset = 0;
+            bufferInfos[setIndex][binding].range = buffer.getSize();
+
+            VkWriteDescriptorSet& write = writes[writeIndex++];
+
+            write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            write.dstSet = descriptorSets[setIndex];
+            write.dstBinding = binding;
+            write.dstArrayElement = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            write.pBufferInfo = &bufferInfos[setIndex][binding];
+        }
+    }
+
+    vkUpdateDescriptorSets(
+        device,
+        9,
+        writes,
+        0,
+        nullptr
+    );
+
+    // --------------------------------------------------
+    // 6. Create pipeline layout with push constants
+    // --------------------------------------------------
+    VkPushConstantRange pushConstantRange{};
+    pushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    pushConstantRange.offset = 0;
+    pushConstantRange.size = sizeof(ComputePushConstants);
+
+    VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
+    pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pipelineLayoutInfo.setLayoutCount = 1;
+    pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout;
+    pipelineLayoutInfo.pushConstantRangeCount = 1;
+    pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
+
+    result = vkCreatePipelineLayout(
+        device,
+        &pipelineLayoutInfo,
+        nullptr,
+        &pipeLineLayout
+    );
+
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Failed to create pipeline layout.");
+
+    // --------------------------------------------------
+    // 7. Load compute shader
+    // --------------------------------------------------
+
+    auto shaderCode = readFile(spvFileName);
+
+    if (shaderCode.empty() || shaderCode.size() % sizeof(uint32_t) != 0)
+        throw std::runtime_error("Invalid SPIR-V shader file.");
+
+    VkShaderModuleCreateInfo shaderModuleInfo{};
+    shaderModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    shaderModuleInfo.codeSize = shaderCode.size();
+    shaderModuleInfo.pCode =
+        reinterpret_cast<const uint32_t*>(shaderCode.data());
+
+    VkShaderModule shaderModule = VK_NULL_HANDLE;
+
+    result = vkCreateShaderModule(
+        device,
+        &shaderModuleInfo,
+        nullptr,
+        &shaderModule
+    );
+
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Failed to create shader module.");
+
+    // --------------------------------------------------
+    // 8. Create compute pipeline
+    // --------------------------------------------------
+
+    VkPipelineShaderStageCreateInfo shaderStageInfo{};
+    shaderStageInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    shaderStageInfo.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    shaderStageInfo.module = shaderModule;
+    shaderStageInfo.pName = "main";
+
+    VkComputePipelineCreateInfo computePipelineInfo{};
+    computePipelineInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    computePipelineInfo.layout = pipeLineLayout;
+    computePipelineInfo.stage = shaderStageInfo;
+
+    result = vkCreateComputePipelines(
+        device,
+        VK_NULL_HANDLE,
+        1,
+        &computePipelineInfo,
+        nullptr,
+        &pipeLine
+    );
+
+    vkDestroyShaderModule(device, shaderModule, nullptr);
+
+    if (result != VK_SUCCESS)
+        throw std::runtime_error("Failed to create compute pipeline.");
 }
 
 ComputeShaders::~ComputeShaders()
@@ -243,9 +497,77 @@ ComputeShaders::~ComputeShaders()
     
 }
 
-void ComputeShaders::recordDispatch(VkCommandBuffer cmdBuffer, uint32_t groupX, uint32_t groupY, uint32_t groupZ)
+VkDescriptorSet ComputeShaders::getDescriptorSet(uint32_t index) const
 {
-    vkCmdBindPipeline(cmdBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLine);
-    vkCmdBindDescriptorSets(cmdBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeLineLayout, 0, 1, &descriptorSet, 0, nullptr);
+    if (index >= 3)
+        throw std::out_of_range("Invalid descriptor set index.");
+
+    return descriptorSets[index];
+}
+
+void ComputeShaders::recordDispatch(
+    VkCommandBuffer cmdBuffer,
+    uint32_t descriptorSetIndex,
+    const ComputePushConstants& uniforms,
+    uint32_t groupX,
+    uint32_t groupY,
+    uint32_t groupZ)
+{
+    if (descriptorSetIndex >= 3)
+        throw std::out_of_range("Invalid descriptor set index.");
+
+    vkCmdBindPipeline(
+        cmdBuffer,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        pipeLine
+    );
+
+    vkCmdBindDescriptorSets(
+        cmdBuffer,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        pipeLineLayout,
+        0,
+        1,
+        &descriptorSets[descriptorSetIndex],
+        0,
+        nullptr
+    );
+
+    vkCmdPushConstants(
+        cmdBuffer,
+        pipeLineLayout,
+        VK_SHADER_STAGE_COMPUTE_BIT,
+        0,
+        sizeof(uniforms),
+        &uniforms
+    );
+
+    vkCmdDispatch(cmdBuffer, groupX, groupY, groupZ);
+}
+
+// Existing copy-test dispatch
+void ComputeShaders::recordDispatch(
+    VkCommandBuffer cmdBuffer,
+    uint32_t groupX,
+    uint32_t groupY,
+    uint32_t groupZ)
+{
+    vkCmdBindPipeline(
+        cmdBuffer,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        pipeLine
+    );
+
+    vkCmdBindDescriptorSets(
+        cmdBuffer,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        pipeLineLayout,
+        0,
+        1,
+        &descriptorSets[0],
+        0,
+        nullptr
+    );
+
     vkCmdDispatch(cmdBuffer, groupX, groupY, groupZ);
 }

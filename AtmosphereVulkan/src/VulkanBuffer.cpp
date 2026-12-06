@@ -190,20 +190,48 @@ uint32_t VulkanBuffer::findMemoryType(VkPhysicalDevice physicalDevice, uint32_t 
 	throw std::runtime_error("Failed to find suitable memory type!");
 }
 
+/**
+ * @brief Copies CPU data into the persistently mapped buffer.
+ *
+ * @param data Source data to copy.
+ * @param dataSize Number of bytes to copy.
+ * @param offset Destination offset in bytes.
+ * @return true if the copy succeeds; otherwise, false.
+ */
+bool VulkanBuffer::copyTo(
+	const void* data,
+	VkDeviceSize dataSize,
+	VkDeviceSize offset)
+{
+	if (mappedPtr == nullptr)
+	{
+		std::cerr << "Cannot copy data: Buffer is not host-mapped!\n";
+		return false;
+	}
 
-void VulkanBuffer::copyTo(const void* data, VkDeviceSize dataSize, VkDeviceSize offset) {
-    if (mappedPtr == nullptr) {
-        std::cout << "Cannot copy data: Buffer is not host-mapped (is it GpuOnly?)!\n";
-        return;
-    }
+	if (data == nullptr && dataSize > 0)
+	{
+		std::cerr << "Cannot copy data: Source data is null!\n";
+		return false;
+	}
 
-    if (offset + dataSize > size) {
-        std::cout << "Cannot copy data: Target size exceeds buffer size!\n";
-        return;
-    }
+	// Check bounds without risking integer overflow.
+	if (offset > size || dataSize > size - offset)
+	{
+		std::cerr << "Cannot copy data: Target size exceeds buffer size!\n";
+		return false;
+	}
 
-    // Cast to char* for safe byte-level pointer arithmetic with offset
-    std::memcpy(static_cast<char*>(mappedPtr) + offset, data, static_cast<size_t>(dataSize));
+	if (dataSize == 0)
+		return true;
+
+	std::memcpy(
+		static_cast<char*>(mappedPtr) + offset,
+		data,
+		static_cast<size_t>(dataSize)
+	);
+
+	return true;
 }
 
 VulkanBuffer::VulkanBuffer(VulkanBuffer&& other) noexcept

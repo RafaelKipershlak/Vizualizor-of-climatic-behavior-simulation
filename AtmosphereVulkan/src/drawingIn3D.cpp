@@ -27,7 +27,14 @@
 #include "ParticleFormat.h"
 #include "UIManager.h"
 #include <memory>
-
+#include "FrameManager.h"
+#include <array>
+#include <condition_variable>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <exception>
+#include <utility>
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -462,6 +469,113 @@ static void uploadInitialBuffers(
     vkQueueWaitIdle(vkSetup->getGraphicsQueue());
 }
 
+static void uploadGeometryBuffers(
+    VulkanSetup* vkSetup,
+    const VulkanBuffer& vStagingBuffer,
+    const VulkanBuffer& verticesBuffer,
+    VkDeviceSize vBufferSize,
+    const VulkanBuffer& iStagingBuffer,
+    const VulkanBuffer& indicesBuffer,
+    VkDeviceSize iBufferSize)
+{
+    for (size_t i = 0; i < vkSetup->getCommandBuffersCount(); i++)
+    {
+        if (vkSetup->StartRecording(i))
+        {
+            VkCommandBuffer commandBuffer =
+                vkSetup->getCommandBuffer(i);
+
+            // Copy Earth vertices
+            VkBufferCopy vertexCopy{};
+            vertexCopy.size = vBufferSize;
+
+            vkCmdCopyBuffer(
+                commandBuffer,
+                vStagingBuffer.getBuffer(),
+                verticesBuffer.getBuffer(),
+                1,
+                &vertexCopy
+            );
+
+            // Make vertex data available to the graphics pipeline
+            Sync::bufferBarrier(
+                commandBuffer,
+                verticesBuffer.getBuffer(),
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+                0,
+                vBufferSize
+            );
+
+            // Copy Earth indices
+            VkBufferCopy indexCopy{};
+            indexCopy.size = iBufferSize;
+
+            vkCmdCopyBuffer(
+                commandBuffer,
+                iStagingBuffer.getBuffer(),
+                indicesBuffer.getBuffer(),
+                1,
+                &indexCopy
+            );
+
+            // Make index data available to the graphics pipeline
+            Sync::bufferBarrier(
+                commandBuffer,
+                indicesBuffer.getBuffer(),
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+                VK_ACCESS_2_INDEX_READ_BIT,
+                0,
+                iBufferSize
+            );
+
+            vkSetup->StopRecording(i);
+            vkSetup->submitCommandBuffer(i);
+        }
+    }
+
+    vkQueueWaitIdle(vkSetup->getGraphicsQueue());
+}
+
+/**
+ * @brief Holds a validated particle frame and its owned particle data.
+ *
+ * The particle data remains valid independently of the memory-mapped file.
+ */
+struct LoadedFrame
+{
+    FrameHeader header{};
+    std::vector<char> particleData;
+};
+
+/**
+ * @brief Thread-safe queue for transferring loaded frames to the main thread.
+ */
+struct FrameLoadingQueue
+{
+    static constexpr size_t MAX_QUEUED_FRAMES = 2;
+
+    std::queue<LoadedFrame> frames;
+
+    std::mutex mutex;
+    std::condition_variable condition;
+
+    bool finished = false;
+    bool stopRequested = false;
+    std::exception_ptr loadingError = nullptr;
+};
+
+enum class FrameLoadStatus
+{
+    Ready,
+    NotReady,
+    Finished
+};
+
 static const char* mapAndValidateParticleFrame(
     MmapStreamer& particleStreamer,
     const char* filepath,
@@ -539,74 +653,402 @@ static const char* mapAndValidateParticleFrame(
         + sizeof(FrameHeader);
 }
 
-static void uploadParticleDataToGpu(
-    VulkanSetup* vkSetup,
-    VulkanBuffer& stagingBuffer,
-    const VulkanBuffer& bufferA,
-    const char* particleData,
-    VkDeviceSize particleDataSize)
+/**
+ * @brief Loads and validates a particle frame into independently owned memory.
+ *
+ * @param filepath Path to the particle frame file.
+ * @return A LoadedFrame containing the validated header and particle data.
+ * @throws std::runtime_error if mapping or frame validation fails.
+ */
+static LoadedFrame loadParticleFrame(const char* filepath)
 {
-    // Copy particle bytes from the mapped file into staging memory.
-    stagingBuffer.copyTo(
-        particleData,
+    MmapStreamer streamer;
+
+    LoadedFrame loadedFrame{};
+    VkDeviceSize particleDataSize = 0;
+
+    const char* mappedData = mapAndValidateParticleFrame(
+        streamer,
+        filepath,
+        loadedFrame.header,
         particleDataSize
     );
 
-    // ==========================================
-    // Step C - Record the GPU copy
-    // ==========================================
+    // Copy the payload before the memory mapping is closed.
+    loadedFrame.particleData.assign(
+        mappedData,
+        mappedData + particleDataSize
+    );
 
-    if (!vkSetup->StartRecording(0))
+    return loadedFrame;
+}
+
+
+/**
+ * @brief Loads a sequence of particle frames and places them in the shared queue.
+ *
+ * @param loadingQueue Thread-safe queue receiving the loaded frames.
+ * @param firstFrameIndex Index of the first frame to load.
+ * @param frameCount Number of consecutive frames to load.
+ *
+ * @throws No exceptions escape this function; loading errors are stored
+ *         in loadingQueue.loadingError.
+ */
+static void frameLoadingWorker(
+    FrameLoadingQueue& loadingQueue,
+    uint32_t firstFrameIndex,
+    uint32_t frameCount)
+{
+    try
     {
-        throw std::runtime_error("Failed to start particle upload command buffer!");
+        for (uint32_t i = 0; i < frameCount; ++i)
+        {
+            {
+                std::lock_guard<std::mutex> lock(loadingQueue.mutex);
+
+                if (loadingQueue.stopRequested)
+                    break;
+            }
+
+            uint32_t frameIndex = firstFrameIndex + i;
+
+            char filepath[64];
+            std::snprintf(
+                filepath,
+                sizeof(filepath),
+                "data/frame_%06u.bin",
+                frameIndex
+            );
+
+            // Load and validate the frame.
+            LoadedFrame loadedFrame = loadParticleFrame(filepath);
+
+            // Transfer ownership of the frame into the shared queue.
+            {
+                std::unique_lock<std::mutex> lock(loadingQueue.mutex);
+
+                // Wait until the queue has space or shutdown is requested.
+                loadingQueue.condition.wait(lock, [&loadingQueue]()
+                    {
+                        return loadingQueue.stopRequested ||
+                            loadingQueue.frames.size() < FrameLoadingQueue::MAX_QUEUED_FRAMES;
+                    });
+
+                // Stop without inserting another frame.
+                if (loadingQueue.stopRequested)
+                    break;
+
+                loadingQueue.frames.push(std::move(loadedFrame));
+            }
+
+            // Notify the main thread that a frame is available.
+            loadingQueue.condition.notify_one();
+        }
+    }
+    catch (...)
+    {
+        std::lock_guard<std::mutex> lock(loadingQueue.mutex);
+
+        loadingQueue.loadingError = std::current_exception();
     }
 
-    VkCommandBuffer commandBuffer = vkSetup->getCommandBuffer(0);
+    // Indicate that this worker has finished, successfully or otherwise.
+    {
+        std::lock_guard<std::mutex> lock(loadingQueue.mutex);
+
+        loadingQueue.finished = true;
+    }
+
+    loadingQueue.condition.notify_all();
+}
+
+/**
+ * @brief Retrieves the next loaded frame from the thread-safe queue.
+ *
+ * Waits until a frame is available or the loader has finished.
+ *
+ * @param loadingQueue Queue containing loaded frames.
+ * @param loadedFrame Receives the next available frame.
+ * @return true if a frame was retrieved; false if loading finished.
+ * @throws The exception captured by the loader if loading failed and
+ *         no more queued frames remain.
+ */
+static bool getNextLoadedFrame(
+    FrameLoadingQueue& loadingQueue,
+    LoadedFrame& loadedFrame)
+{
+    std::unique_lock<std::mutex> lock(loadingQueue.mutex);
+
+    // Wait until a frame is available or loading finishes.
+    loadingQueue.condition.wait(lock, [&loadingQueue]()
+        {
+            return !loadingQueue.frames.empty() || loadingQueue.finished;
+        });
+
+    // No frames remain, and the worker has finished.
+    if (loadingQueue.frames.empty())
+    {
+        if (loadingQueue.loadingError)
+            std::rethrow_exception(loadingQueue.loadingError);
+
+        return false;
+    }
+
+    // Transfer ownership of the next frame to the caller.
+    loadedFrame = std::move(loadingQueue.frames.front());
+    loadingQueue.frames.pop();
+
+    // Release the lock before notifying the worker.
+    lock.unlock();
+
+    // Tell the worker that space is available in the queue.
+    loadingQueue.condition.notify_one();
+
+    return true;
+}
+
+/**
+ * @brief Attempts to retrieve the next loaded frame without blocking.
+ *
+ * @param loadingQueue Queue shared between the loader and rendering threads.
+ * @param loadedFrame Receives the next frame when one is available.
+ *
+ * @return Ready if a frame was retrieved,
+ *         NotReady if the queue is currently empty but loading continues,
+ *         Finished if loading has completed and no frames remain.
+ *
+ * @throws The exception stored by the loader if loading failed and
+ *         no queued frames remain.
+ */
+static FrameLoadStatus tryGetNextLoadedFrame(
+    FrameLoadingQueue& loadingQueue,
+    LoadedFrame& loadedFrame)
+{
+    std::unique_lock<std::mutex> lock(loadingQueue.mutex);
+
+    // No frame is currently available.
+    if (loadingQueue.frames.empty())
+    {
+        // The loader may still produce more frames.
+        if (!loadingQueue.finished)
+            return FrameLoadStatus::NotReady;
+
+        // Loading has finished and the queue is empty.
+        if (loadingQueue.loadingError)
+            std::rethrow_exception(loadingQueue.loadingError);
+
+        return FrameLoadStatus::Finished;
+    }
+
+    // Transfer ownership of the next frame to the caller.
+    loadedFrame = std::move(loadingQueue.frames.front());
+    loadingQueue.frames.pop();
+
+    // Release the lock before notifying the worker.
+    lock.unlock();
+
+    // Tell the worker that space is available in the queue.
+    loadingQueue.condition.notify_one();
+
+    return FrameLoadStatus::Ready;
+}
+
+/**
+ * @brief Uploads particle data using either blocking or nonblocking slot acquisition.
+ *
+ * @param vkSetup Vulkan setup managing upload command buffers and fences.
+ * @param slotIndex Index of the upload slot to use.
+ * @param stagingBuffer Staging buffer associated with the selected slot.
+ * @param destinationBuffer GPU buffer receiving the particle data.
+ * @param particleData CPU source data.
+ * @param particleDataSize Number of bytes to upload.
+ * @param waitForSlot If true, wait for the slot; otherwise return immediately
+ *                    if it is busy.
+ *
+ * @return VK_SUCCESS if the upload was submitted,
+ *         VK_NOT_READY if a nonblocking slot acquisition finds a busy slot.
+ *
+ * @throws std::runtime_error if recording, copying, or submission fails.
+ */
+static VkResult uploadParticleDataToGpu(
+    VulkanSetup* vkSetup,
+    uint32_t slotIndex,
+    VulkanBuffer& stagingBuffer,
+    const VulkanBuffer& destinationBuffer,
+    const char* particleData,
+    VkDeviceSize particleDataSize,
+    bool waitForSlot)
+{
+    VkResult result = VK_SUCCESS;
+
+    if (waitForSlot)
+    {
+        if (!vkSetup->StartUploadRecording(slotIndex))
+        {
+            throw std::runtime_error(
+                "Failed to start blocking upload recording!"
+            );
+        }
+    }
+    else
+    {
+        result = vkSetup->TryStartUploadRecording(slotIndex);
+
+        if (result != VK_SUCCESS)
+            return result;
+    }
+
+    // Keep the rest of your existing function unchanged.
+    // Attempt to start recording without waiting for the GPU.
+    result = vkSetup->TryStartUploadRecording(slotIndex);
+
+    if (result != VK_SUCCESS)
+        return result;
+
+    if (!stagingBuffer.copyTo(particleData, particleDataSize))
+        throw std::runtime_error(
+            "Failed to copy particle data into staging buffer!"
+        );
+
+    VkCommandBuffer commandBuffer =
+        vkSetup->getUploadCommandBuffer(slotIndex);
 
     VkBufferCopy copyRegion{};
     copyRegion.srcOffset = 0;
     copyRegion.dstOffset = 0;
     copyRegion.size = particleDataSize;
 
-    vkCmdCopyBuffer(
-        commandBuffer,
-        stagingBuffer.getBuffer(),
-        bufferA.getBuffer(),
-        1,
-        &copyRegion
-    );
-
+    // Wait for previous compute reads before overwriting the buffer.
     Sync::bufferBarrier(
         commandBuffer,
-        bufferA.getBuffer(),
-
+        destinationBuffer.getBuffer(),
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
-
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-
         0,
         particleDataSize
     );
 
-    if (!vkSetup->StopRecording(0))
-    {
-        throw std::runtime_error("Failed to finish particle upload command buffer!");
-    }
+    vkCmdCopyBuffer(
+        commandBuffer,
+        stagingBuffer.getBuffer(),
+        destinationBuffer.getBuffer(),
+        1,
+        &copyRegion
+    );
 
-    vkSetup->submitCommandBuffer(0);
+    // Make uploaded data available to subsequent compute operations.
+    Sync::bufferBarrier(
+        commandBuffer,
+        destinationBuffer.getBuffer(),
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        0,
+        particleDataSize
+    );
 
-    // Wait until the GPU has completed the upload.
-    VkResult uploadResult = vkQueueWaitIdle(vkSetup->getGraphicsQueue());
+    if (!vkSetup->StopUploadRecording(slotIndex))
+        throw std::runtime_error(
+            "Failed to finish particle upload recording!"
+        );
 
-    if (uploadResult != VK_SUCCESS)
-    {
-        throw std::runtime_error("Particle upload failed!");
-    }
+    if (!vkSetup->submitUploadCommandBuffer(slotIndex))
+        throw std::runtime_error(
+            "Failed to submit particle upload!"
+        );
 
-    std::cout << "Particle upload completed successfully!\n";
+    std::cout << "Particle upload submitted using slot "
+        << slotIndex << "!\n";
+
+    return VK_SUCCESS;
+}
+
+/**
+ * @brief Loads, validates, and uploads a particle frame to a GPU buffer.
+ *
+ * @param vkSetup Vulkan setup object managing upload resources.
+ * @param slotIndex Upload slot to use for this operation.
+ * @param stagingBuffer CPU-visible staging buffer for this slot.
+ * @param destinationBuffer GPU buffer receiving the particle data.
+ * @param frameIndex Index of the frame file to load.
+ * @param expectedParticleCount Expected number of particles.
+ * @return The validated frame header.
+ * @throws std::runtime_error if loading, validation, or uploading fails.
+ */
+static FrameHeader uploadFrameToBuffer(
+    VulkanSetup* vkSetup,
+    uint32_t slotIndex,
+    VulkanBuffer& stagingBuffer,
+    VulkanBuffer& destinationBuffer,
+    uint32_t frameIndex,
+    uint32_t expectedParticleCount)
+{
+    char filepath[64];
+    std::snprintf(filepath, sizeof(filepath), "data/frame_%06u.bin", frameIndex);
+
+    MmapStreamer streamer;
+    FrameHeader header{};
+    VkDeviceSize particleDataSize = 0;
+
+    const char* particleData = mapAndValidateParticleFrame(
+        streamer, filepath, header, particleDataSize);
+
+    if (header.particleCount != expectedParticleCount)
+        throw std::runtime_error(
+            "Particle count does not match the existing GPU buffers!");
+
+    uploadParticleDataToGpu(
+        vkSetup,
+        slotIndex,
+        stagingBuffer,
+        destinationBuffer,
+        particleData,
+        particleDataSize,
+        true);
+
+    return header;
+}
+
+/**
+ * @brief Restores the initial three particle frames to their GPU buffers.
+ *
+ * Uses two upload slots and their corresponding staging buffers.
+ *
+ * @param vkSetup Vulkan setup object managing upload resources.
+ * @param stagingBuffer0 Staging buffer for upload slot 0.
+ * @param stagingBuffer1 Staging buffer for upload slot 1.
+ * @param bufferA GPU buffer receiving frame 0.
+ * @param bufferB GPU buffer receiving frame 1.
+ * @param bufferC GPU buffer receiving frame 2.
+ * @param particleCount Expected number of particles in each frame.
+ * @return Headers for the three restored frames.
+ * @throws std::runtime_error if loading, validation, or uploading fails.
+ */
+static std::array<FrameHeader, 3> restoreInitialFrames(
+    VulkanSetup* vkSetup,
+    VulkanBuffer& stagingBuffer0,
+    VulkanBuffer& stagingBuffer1,
+    VulkanBuffer& bufferA,
+    VulkanBuffer& bufferB,
+    VulkanBuffer& bufferC,
+    uint32_t particleCount)
+{
+    std::array<FrameHeader, 3> headers{};
+
+    // Upload frame 0 using slot 0.
+    headers[0] = uploadFrameToBuffer(vkSetup, 0, stagingBuffer0, bufferA, 0, particleCount);
+
+    // Upload frame 1 using slot 1.
+    headers[1] = uploadFrameToBuffer(vkSetup, 1, stagingBuffer1, bufferB, 1, particleCount);
+
+    // Reuse slot 0 for frame 2.
+    headers[2] = uploadFrameToBuffer(vkSetup, 0, stagingBuffer0, bufferC, 2, particleCount);
+
+    return headers;
 }
 
 static void printOriginalCpuParticles(
@@ -638,6 +1080,91 @@ static void printOriginalCpuParticles(
     }
 }
 
+
+static void executeParticleInterpolationAndReadback(
+    VulkanSetup* vkSetup,
+    ComputeShaders& interpolationCompute,
+    const VulkanBuffer& renderQueue,
+    const VulkanBuffer& readbackBuffer,
+    uint32_t particleCount,
+    VkDeviceSize particleDataSize,
+    float alpha)
+{
+    uint32_t groupX = particleCount / 64 + (particleCount % 64 != 0);
+
+    if (!vkSetup->StartComputeRecording(0))
+    {
+        throw std::runtime_error(
+            "Failed to start interpolation command buffer!"
+        );
+    }
+
+    VkCommandBuffer cmd =
+        vkSetup->getComputeCommandBuffer(0);
+
+    // 1. Dispatch interpolation shader
+    ComputePushConstants pushConstants{};
+    pushConstants.alpha = alpha;
+    pushConstants.particleCount = particleCount;
+
+    interpolationCompute.recordDispatch(
+        cmd,
+        0,                  // Descriptor set: A -> B
+        pushConstants,
+        groupX
+    );
+
+    // 2. Make compute writes available to transfer reads
+    Sync::bufferBarrier(
+        cmd,
+        renderQueue.getBuffer(),
+
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_TRANSFER_READ_BIT,
+
+        0,
+        particleDataSize
+    );
+
+    // 3. Copy interpolated particles to readback buffer
+    VkBufferCopy copy{};
+    copy.srcOffset = 0;
+    copy.dstOffset = 0;
+    copy.size = particleDataSize;
+
+    vkCmdCopyBuffer(
+        cmd,
+        renderQueue.getBuffer(),
+        readbackBuffer.getBuffer(),
+        1,
+        &copy
+    );
+
+    if (!vkSetup->StopComputeRecording(0))
+    {
+        throw std::runtime_error(
+            "Failed to finish interpolation command buffer!"
+        );
+    }
+
+    vkSetup->submitComputeCommandBuffer(0);
+
+    // 4. Wait for compute and readback copy to finish
+    VkResult result =
+        vkQueueWaitIdle(vkSetup->getComputeQueue());
+
+    if (result != VK_SUCCESS)
+    {
+        throw std::runtime_error(
+            "Interpolation execution failed!"
+        );
+    }
+}
+
+
 static void executeParticleComputeAndReadback(
     VulkanSetup* vkSetup,
     ComputeShaders& particleCompute,
@@ -646,7 +1173,7 @@ static void executeParticleComputeAndReadback(
     uint32_t particleCount,
     VkDeviceSize particleDataSize)
 {
-    uint32_t groupX = (particleCount + 63) / 64;
+    uint32_t groupX = particleCount / 64 + (particleCount % 64 != 0);
 
     if (!vkSetup->StartComputeRecording(0))
     {
@@ -707,7 +1234,7 @@ static void executeParticleComputeAndReadback(
 
 static void verifyParticleComputeReadback(
     VkDevice device,
-    VulkanBuffer& readbackBuffer,
+    const VulkanBuffer& readbackBuffer,
     const Particle* originalParticles,
     uint32_t particleCount)
 {
@@ -779,6 +1306,107 @@ static void verifyParticleComputeReadback(
     }
 }
 
+// Generates predictable particle positions relative to frame A.
+static std::vector<Particle> createInterpolationTestParticles(
+    const std::vector<Particle>& particlesA,
+    float positionOffset,
+    float temperatureOffset,
+    float velocityOffset,
+    uint32_t packedAttributes)
+{
+    std::vector<Particle> particlesB(particlesA.size());
+
+    for (size_t i = 0; i < particlesA.size(); ++i)
+    {
+        Particle p{};
+
+        // Slightly move the particle from its original position.
+        p.position[0] = particlesA[i].position[0] + positionOffset;
+        p.position[1] = particlesA[i].position[1] + positionOffset;
+        p.position[2] = particlesA[i].position[2] + positionOffset;
+
+        // Slightly change temperature.
+        p.temperature = particlesA[i].temperature + temperatureOffset;
+
+        // Slightly change velocity.
+        p.velocity[0] = particlesA[i].velocity[0] + velocityOffset;
+        p.velocity[1] = particlesA[i].velocity[1] + velocityOffset;
+        p.velocity[2] = particlesA[i].velocity[2] + velocityOffset;
+
+        p.packedAttributes = packedAttributes;
+
+        particlesB[i] = p;
+    }
+
+    return particlesB;
+}
+
+static void testInterpolationAlpha(
+    VulkanSetup* vkSetup,
+    ComputeShaders& interpolationCompute,
+    const VulkanBuffer& renderQueue,
+    const VulkanBuffer& readbackBuffer,
+    uint32_t particleCount,
+    VkDeviceSize particleDataSize,
+    const Particle* particlesA,
+    const std::vector<Particle>& particlesB,
+    float alpha)
+{
+    // Calculate expected CPU result
+    std::vector<Particle> expectedParticles(particleCount);
+
+    for (uint32_t i = 0; i < particleCount; ++i)
+    {
+        const Particle& a = particlesA[i];
+        const Particle& b = particlesB[i];
+
+        Particle expected{};
+
+        for (int j = 0; j < 3; ++j)
+        {
+            expected.position[j] =
+                a.position[j] +
+                (b.position[j] - a.position[j]) * alpha;
+
+            expected.velocity[j] =
+                a.velocity[j] +
+                (b.velocity[j] - a.velocity[j]) * alpha;
+        }
+
+        expected.temperature =
+            a.temperature +
+            (b.temperature - a.temperature) * alpha;
+
+        expected.packedAttributes = a.packedAttributes;
+
+        expectedParticles[i] = expected;
+    }
+
+    std::cout << "\n====================================\n";
+    std::cout << "Testing interpolation alpha = " << alpha << "\n";
+    std::cout << "====================================\n";
+
+    // Execute GPU interpolation
+    executeParticleInterpolationAndReadback(
+        vkSetup,
+        interpolationCompute,
+        renderQueue,
+        readbackBuffer,
+        particleCount,
+        particleDataSize,
+        alpha
+    );
+
+    // Compare GPU output with expected CPU output
+    verifyParticleComputeReadback(
+        vkSetup->getDevice(), // Use your actual device getter if available
+        readbackBuffer,
+        expectedParticles.data(),
+        particleCount
+    );
+}
+
+
 static void recreateSwapchain(
     GLFWwindow* window,
     VkDevice device,
@@ -814,33 +1442,59 @@ static void recreateSwapchain(
     framebufferResized = false;
 }
 
+static float calculateFrameAlpha(
+    double simulationTime,
+    uint64_t timestampA,
+    uint64_t timestampB)
+{
+    if (timestampB <= timestampA)
+        throw std::runtime_error("Invalid frame timestamps.");
+
+    double alpha =
+        (simulationTime - static_cast<double>(timestampA)) /
+        static_cast<double>(timestampB - timestampA);
+
+    return static_cast<float>(std::clamp(alpha, 0.0, 1.0));
+}
+
+
+/**
+ * @brief Updates simulation playback, calculates the interpolation alpha
+ *        for the active frame pair, updates the UI, and handles camera reset.
+ *
+ * @param lastTime      Previous time returned by glfwGetTime().
+ * @param fps           Smoothed frames-per-second value.
+ * @param uiState       Current simulation and UI state.
+ * @param ui            UI manager used to render the interface.
+ * @param camera        Camera that may be reset by a UI request.
+ * @param extend        Current rendering surface extent.
+ * @param frameManager  Manages the currently active simulation frame pair.
+ */
 static void updatePlaybackAndUI(
     double& lastTime,
     float& fps,
     UIState& uiState,
     UIManager& ui,
     Camera& camera,
-    VkExtent2D extend)
+    VkExtent2D extend,
+    FrameManager& frameManager)
 {
-    double now       = glfwGetTime();
-    float  deltaTime = static_cast<float>(now - lastTime);
-    lastTime         = now;
-    if (deltaTime > 0.0f) fps = 0.9f * fps + 0.1f * (1.0f / deltaTime);
+    double now = glfwGetTime();
+
+    float deltaTime = static_cast<float>(now - lastTime);
+    lastTime = now;
+
+    if (deltaTime > 0.0f)
+        fps = 0.9f * fps + 0.1f * (1.0f / deltaTime);
 
     if (uiState.isPlaying)
     {
-        uiState.alpha += deltaTime * uiState.playbackSpeed;
-        if (uiState.alpha >= 1.0f)
-        {
-            uiState.alpha -= 1.0f;
-            uiState.currentFrame++;
-            if (uiState.currentFrame >= uiState.totalFrames)
-            {
-                uiState.currentFrame = uiState.loopPlayback ? 0 : uiState.totalFrames - 1;
-                if (!uiState.loopPlayback) uiState.isPlaying = false;
-            }
-        }
+        uiState.simulationTime +=
+            deltaTime * uiState.playbackSpeed;
     }
+
+    // Calculate alpha using the currently active frame pair.
+    uiState.alpha = frameManager.getAlpha(uiState.simulationTime);
 
     ui.drawUI(uiState, fps);
 
@@ -850,6 +1504,7 @@ static void updatePlaybackAndUI(
         uiState.requestResetView = false;
     }
 }
+
 
 static bool acquireNextSwapchainImage(
     VkDevice device,
@@ -907,7 +1562,6 @@ static bool acquireNextSwapchainImage(
     // link the current image to the current frame
     frameSync.setImagesInFlight(imageIndex, currentFrame);
 
-    vkResetFences(device, 1, &currentFence);
     return true;
 }
 
@@ -987,13 +1641,24 @@ static void recordAndSubmitFrame(
     const VulkanBuffer& indicesBuffer,
     uint32_t indexCount,
     const Camera::Mat4& model,
-    const VulkanBuffer& particleBuffer,
-    uint32_t particleDrawCount,
+    ComputeShaders& particleInterpolationCompute,
+    const VulkanBuffer& renderQueue,
+    uint32_t particleCount,
+    float alpha,
+    uint32_t activePairIndex,
     UIManager& ui,
     int currentFrame,
     uint32_t imageIndex,
     VkFence currentFence)
 {
+    //==========================================================
+    // Check the Index
+    //==========================================================
+    if (activePairIndex >= 3)
+    {
+        throw std::runtime_error("Invalid interpolation descriptor set index.");
+    }
+
     //==========================================================
     // building image memory barrier
     //==========================================================
@@ -1028,9 +1693,64 @@ static void recordAndSubmitFrame(
     renderingInfo.pDepthAttachment = &depthAttachment;
 
     // render the image
-    if (vkSetup->StartRecording(currentFrame))
-    {
+    if (!vkSetup->StartRecording(currentFrame))
+        throw std::runtime_error("Failed to start frame command buffer recording!");
+
+    // Record commands...
         VkCommandBuffer commandBuffer = vkSetup->getCommandBuffer(currentFrame);
+
+        // --------------------------------------------------
+        // 1. Prepare interpolated particle data
+        // --------------------------------------------------
+
+        // previos graphics vertex reads must finish before the compute shaders overwrites renderQueue
+        // meanig before updating the render buffer, we have to make sure the previos computation of of the buffer are finished
+        // this protects the output buffer from being overwritten while the previous graphics frame is still reading it.
+
+        Sync::bufferBarrier(
+            commandBuffer,
+            renderQueue.getBuffer(),
+
+            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+            VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT,
+
+            0,
+            renderQueue.getSize()
+        );
+
+        // Calculate the number of compute workgroups.
+        // Our shader uses local_size_x = 64.
+        uint32_t groupX = particleCount / 64 + (particleCount % 64 != 0);
+
+        ComputePushConstants computeConstants{};
+        computeConstants.alpha = alpha;
+        computeConstants.particleCount = particleCount;
+
+        // Select the interpolation descriptor set according to activePairIndex.
+        particleInterpolationCompute.recordDispatch(
+            commandBuffer,
+            activePairIndex,
+            computeConstants,
+            groupX
+        );
+
+        // Compute writes must be visible to vertex input reads.
+        Sync::bufferBarrier(
+            commandBuffer,
+            renderQueue.getBuffer(),
+
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_WRITE_BIT,
+
+            VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+            VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+
+            0,
+            renderQueue.getSize()
+        );
 
         // start drawing / rendering
 
@@ -1146,7 +1866,7 @@ static void recordAndSubmitFrame(
             nullptr
         );
 
-        VkBuffer particleBufferHandle = particleBuffer.getBuffer();
+        VkBuffer particleBufferHandle = renderQueue.getBuffer();
         VkDeviceSize particleOffset = 0;
         vkCmdBindVertexBuffers(
             commandBuffer,
@@ -1158,7 +1878,7 @@ static void recordAndSubmitFrame(
 
         vkCmdDraw(
             commandBuffer,
-            particleDrawCount, // Number of particles
+            particleCount, // Number of particles
             1,                 // 1 instance
             0,                 // First vertex
             0                  // First instance
@@ -1186,14 +1906,16 @@ static void recordAndSubmitFrame(
 
         swapchainImageLayouts[imageIndex] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
-        vkSetup->StopRecording(currentFrame);
+        if (!vkSetup->StopRecording(currentFrame))
+            throw std::runtime_error("Failed to finish frame command buffer recording!");
+
         vkSetup->submitCommandBuffer(
             currentFrame,
             frameSync.getImageAvailable(currentFrame),
             frameSync.getRenderFinished(currentFrame),
             currentFence
         );
-    }
+    
 }
 
 static bool presentFrame(
@@ -1262,6 +1984,59 @@ static void cleanupRenderResources(
     }
 }
 
+
+/**
+ * @brief Selects an available upload slot without waiting.
+ *
+ * @param preferredSlot The upload slot preferred by the scheduler.
+ * @param slot0Status Current fence status of upload slot 0.
+ * @param slot1Status Current fence status of upload slot 1.
+ *
+ * @return The selected slot index, or UPLOAD_SLOT_COUNT if both slots
+ *         are busy.
+ *
+ * @throws std::runtime_error If the preferred slot is invalid or a
+ *         fence query returned an unexpected error.
+ */
+static uint32_t selectAvailableUploadSlot(
+    uint32_t preferredSlot,
+    VkResult slot0Status,
+    VkResult slot1Status)
+{
+    if (preferredSlot >= VulkanSetup::UPLOAD_SLOT_COUNT)
+    {
+        throw std::runtime_error("Invalid preferred upload slot!");
+    }
+
+    const uint32_t alternativeSlot =
+        (preferredSlot + 1) % VulkanSetup::UPLOAD_SLOT_COUNT;
+
+    const VkResult preferredStatus =
+        (preferredSlot == 0) ? slot0Status : slot1Status;
+
+    const VkResult alternativeStatus =
+        (alternativeSlot == 0) ? slot0Status : slot1Status;
+
+    if (preferredStatus == VK_SUCCESS)
+        return preferredSlot;
+
+    if (preferredStatus != VK_NOT_READY)
+    {
+        throw std::runtime_error("Failed to check preferred upload slot!");
+    }
+
+    if (alternativeStatus == VK_SUCCESS)
+        return alternativeSlot;
+
+    if (alternativeStatus != VK_NOT_READY)
+    {
+        throw std::runtime_error("Failed to check alternative upload slot!");
+    }
+
+    // Both slots are busy.
+    return VulkanSetup::UPLOAD_SLOT_COUNT;
+}
+
 void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 {
     bool framebufferResized = false;
@@ -1322,8 +2097,6 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 
     depthAttachment.clearValue.depthStencil = { 1.0f, 0 };   // Clear depth to 1.0
-
-    
 
     const uint32_t slices = 64;
     const uint32_t stacks = 32;
@@ -1389,28 +2162,6 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         MemoryType::CpuToGpu
     );
 
-    std::vector<Particle> particles = loadParticlesFromBin("data/bin_real/frame_000000.bin");
-
-    VkDeviceSize pBufferSize = sizeof(Particle) * particles.size();
-
-    VulkanBuffer pStagingBuffer(
-        device,
-        physicalDevice,
-        pBufferSize,
-        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-        MemoryType::CpuToGpu
-    );
-
-    pStagingBuffer.copyVector(particles);
-
-    VulkanBuffer particleBuffer(
-        device,
-        physicalDevice,
-        pBufferSize,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-        MemoryType::GpuOnly
-    );
-
     // Load Earth texture into VkImage
     Texture earthTexture(
         physicalDevice,
@@ -1431,82 +2182,143 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         cameraDescriptorSet
     );
 
-    uploadInitialBuffers(
+    uploadGeometryBuffers(
         vkSetup,
         vStagingBuffer,
         verticesBuffer,
         vBufferSize,
         iStagingBuffer,
         indicesBuffer,
-        iBufferSize,
-        pStagingBuffer,
-        particleBuffer,
-        pBufferSize
+        iBufferSize
     );
 
     // ============================================
     // Step A - Map and validate the particle frame
     // ============================================
+    MmapStreamer streamerA;
+    MmapStreamer streamerB;
+    MmapStreamer streamerC;
 
-    MmapStreamer particleStreamer;
-    FrameHeader frameHeader{};
-    VkDeviceSize particleDataSize = 0;
+    FrameHeader headerA{};
+    FrameHeader headerB{};
+    FrameHeader headerC{};
 
-    const char* particleData = mapAndValidateParticleFrame(
-        particleStreamer,
+    VkDeviceSize dataSizeA = 0;
+    VkDeviceSize dataSizeB = 0;
+    VkDeviceSize dataSizeC = 0;
+
+    const char* dataA = mapAndValidateParticleFrame(
+        streamerA,
         "data/frame_000000.bin",
-        frameHeader,
-        particleDataSize
+        headerA,
+        dataSizeA
     );
 
+    const char* dataB = mapAndValidateParticleFrame(
+        streamerB,
+        "data/frame_000001.bin",
+        headerB,
+        dataSizeB
+    );
+
+    const char* dataC = mapAndValidateParticleFrame(
+        streamerC,
+        "data/frame_000002.bin",
+        headerC,
+        dataSizeC
+    );
+
+    // check if the frames have compatible layuots
+    if (headerA.particleCount != headerB.particleCount || headerC.particleCount != headerA.particleCount)
+    {
+        std::cout << "\033[31m Particle counts do not match!\n";
+        throw std::runtime_error("Particle counts do not match.");
+    }
+
+    if (dataSizeA != dataSizeB || dataSizeC != dataSizeA)
+    {
+        std::cout << "\033[31m Particle data sizes do not match!\n";
+        throw std::runtime_error("Particle data sizes do not match.");
+    }
+
+    if (headerB.timestampUnix <= headerA.timestampUnix || headerC.timestampUnix <= headerB.timestampUnix)
+    {
+        std::cout << "\033[31m Frame timestamps are not increasing!\n";
+        throw std::runtime_error("Frame timestamps are not increasing.");
+    }
+
+    const VkDeviceSize expectedDataSize =
+        static_cast<VkDeviceSize>(headerA.particleCount) * sizeof(Particle);
+
+    if (dataSizeA != expectedDataSize || dataSizeB != expectedDataSize || dataSizeC != expectedDataSize)
+    {
+        std::cout << "\033[31m Invalid particle data size.!\n";
+        throw std::runtime_error("Invalid particle data size.");
+    }
+
+    const uint32_t particleCount = headerA.particleCount;
+
     //==========================================
-    // Step B - Create the two buffers
+    // Step B - Create the GPU buffers
     //==========================================
 
-    // Map and validate the file
-    VulkanBuffer stagingBuffer(
+    // Staging buffer for upload slot 0.
+    VulkanBuffer stagingBuffer0(
         device,
         physicalDevice,
-        particleDataSize,
+        dataSizeA,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         MemoryType::CpuToGpu
     );
 
-    // 	Input particle data
+    // Staging buffer for upload slot 1.
+    VulkanBuffer stagingBuffer1(
+        device,
+        physicalDevice,
+        dataSizeA,
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        MemoryType::CpuToGpu
+    );
+
+    // Input frame A
     VulkanBuffer bufferA(
         device,
         physicalDevice,
-        particleDataSize,
+        dataSizeA,
         VK_BUFFER_USAGE_TRANSFER_DST_BIT |
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         MemoryType::GpuOnly
     );
 
-    // 	Compute output
+    // Input frame B
     VulkanBuffer bufferB(
         device,
         physicalDevice,
-        particleDataSize,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        dataSizeA,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT, // Keep for existing readback test
         MemoryType::GpuOnly
     );
 
-    //	Additional simulation buffer
+    //	Third simulation frame
     VulkanBuffer bufferC(
         device,
         physicalDevice,
-        particleDataSize,
+        dataSizeA,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         MemoryType::GpuOnly
     );
 
-    // Particle data prepared for rendering
+    // Particle data prepared for rendering (Interpolated output)
     VulkanBuffer renderQueue(
         device,
         physicalDevice,
-        particleDataSize,
+        dataSizeA,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         MemoryType::GpuOnly
     );
 
@@ -1520,70 +2332,199 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         MemoryType::GpuOnly
     );
 
-    std::vector<const VulkanBuffer*> particleBuffers =
-    {
+    std::vector<const VulkanBuffer*> particleBuffers = {
         &bufferA,
-        &bufferB,
-        &bufferC
+        &bufferB
     };
 
-    ComputeShaders particleCompute(
+    // Existing copy test
+    ComputeShaders particleCopyCompute(
         device,
         particleBuffers,
         "shaders/particle_copy.comp.spv"
     );
 
+    // New interpolation pipeline
+    ComputeShaders particleInterpolationCompute(
+        device,
+        bufferA,
+        bufferB,
+        bufferC,
+        renderQueue,
+        "shaders/particle_interpolate.comp.spv"
+    );
+
+    // Initial upload of Frame A using slot 0.
     uploadParticleDataToGpu(
         vkSetup,
-        stagingBuffer,
+        0,
+        stagingBuffer0,
         bufferA,
-        particleData,
-        particleDataSize
+        dataA,
+        dataSizeA,
+        true
     );
 
-    const Particle* originalParticles =
-        reinterpret_cast<const Particle*>(particleData);
+    // Initial upload of Frame B using slot 1.
+    uploadParticleDataToGpu(
+        vkSetup,
+        1,
+        stagingBuffer1,
+        bufferB,
+        dataB,
+        dataSizeB,
+        true
+    );
 
-    printOriginalCpuParticles(originalParticles, frameHeader.particleCount);
+    // Initial upload of Frame C using slot 0 again.
+    // StartUploadRecording waits until slot 0 is available.
+    uploadParticleDataToGpu(
+        vkSetup,
+        0,
+        stagingBuffer0,
+        bufferC,
+        dataC,
+        dataSizeC,
+        true
+    );
 
-    // We no longer need the mapped file.
-    //particleStreamer.close();
+    // =======================================================
+    // REMOVE AFTER TESTING - Upload Slot Diagnostic Test
+    // =======================================================
 
-    // for testing, get the data back to check if its ok
-    // --------------------------------------------------------------
-    VulkanBuffer readbackBuffer(
+    // 1. Wait for the three initial uploads to finish.
+    // This is only for the diagnostic test, not normal runtime.
+    VkResult idleResult = vkDeviceWaitIdle(device);
+
+    if (idleResult != VK_SUCCESS)
+    {
+        throw std::runtime_error(
+            "Failed to wait for device idle before upload-slot test!"
+        );
+    }
+
+    // 2. Create two temporary destination buffers.
+    // These are separate from bufferA, bufferB, and bufferC.
+    VulkanBuffer testBuffer0(
         device,
         physicalDevice,
-        particleDataSize,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        MemoryType::GpuToCpu
-    );
-    // --------------------------------------------------------------
-
-    // Use the actual number from ParticleFileHeader.
-    uint32_t particleCount = frameHeader.particleCount;
-
-    executeParticleComputeAndReadback(
-        vkSetup,
-        particleCompute,
-        bufferB,
-        readbackBuffer,
-        particleCount,
-        particleDataSize
+        dataSizeA,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        MemoryType::GpuOnly
     );
 
-    // ==========================================
-    // Temporary CPU readback test
-    // ==========================================
-    verifyParticleComputeReadback(
+    VulkanBuffer testBuffer1(
         device,
-        readbackBuffer,
-        originalParticles,
-        particleCount
+        physicalDevice,
+        dataSizeA,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        MemoryType::GpuOnly
     );
 
+    // 3. Submit an upload using slot 0.
+    VkResult testResult0 = uploadParticleDataToGpu(
+        vkSetup,
+        0,
+        stagingBuffer0,
+        testBuffer0,
+        dataA,
+        dataSizeA,
+        false
+    );
+
+    if (testResult0 != VK_SUCCESS)
+    {
+        throw std::runtime_error("Upload-slot test: slot 0 submission failed!");
+    }
+
+    // 4. Immediately submit another upload using slot 1.
+    VkResult testResult1 = uploadParticleDataToGpu(
+        vkSetup,
+        1,
+        stagingBuffer1,
+        testBuffer1,
+        dataB,
+        dataSizeB,
+        false
+    );
+
+    if (testResult1 != VK_SUCCESS)
+    {
+        throw std::runtime_error("Upload-slot test: slot 1 submission failed!");
+    }
+
+    // 5. Check both upload fences without waiting.
+    VkResult status0 = vkSetup->getUploadFenceStatus(0);
+    VkResult status1 = vkSetup->getUploadFenceStatus(1);
+
+    std::cout
+        << "\n========== UPLOAD SLOT DIAGNOSTIC ==========\n"
+        << "Slot 0: " << status0
+        << (status0 == VK_SUCCESS ? " (Completed)" :
+            status0 == VK_NOT_READY ? " (Busy)" : " (Error)")
+        << "\n"
+        << "Slot 1: " << status1
+        << (status1 == VK_SUCCESS ? " (Completed)" :
+            status1 == VK_NOT_READY ? " (Busy)" : " (Error)")
+        << "\n============================================\n";
+
+    // 6. Test the scheduler's slot-selection logic using simulated statuses.
+
+    std::cout << "\n========== SLOT SELECTION LOGIC TEST ==========\n";
+
+    // Test 1: Preferred slot busy, alternative available.
+    uint32_t testSelection1 = selectAvailableUploadSlot(
+        0,
+        VK_NOT_READY,
+        VK_SUCCESS
+    );
+
+    std::cout << "Test 1 - Expected slot 1, selected: "
+        << testSelection1 << '\n';
+
+    // Test 2: Both slots busy.
+    uint32_t testSelection2 = selectAvailableUploadSlot(
+        0,
+        VK_NOT_READY,
+        VK_NOT_READY
+    );
+
+    std::cout << "Test 2 - Expected no available slot, selected: "
+        << testSelection2 << '\n';
+
+    // Test 3: Preferred slot available.
+    uint32_t testSelection3 = selectAvailableUploadSlot(
+        0,
+        VK_SUCCESS,
+        VK_NOT_READY
+    );
+
+    std::cout << "Test 3 - Expected slot 0, selected: "
+        << testSelection3 << '\n';
+
+    std::cout << "===============================================\n";
+   
+    // 7. Wait for the diagnostic uploads to finish
+    // before continuing with normal rendering.
+    idleResult = vkDeviceWaitIdle(device);
+
+    if (idleResult != VK_SUCCESS)
+    {
+        throw std::runtime_error(
+            "Failed to wait for diagnostic uploads to finish!"
+        );
+    }
+
+    // =======================================================
+    // END OF REMOVE AFTER TESTING
+    // =======================================================
+    
     // We no longer need the mapped file.
-    particleStreamer.close();
+    streamerA.close();
+    streamerB.close();
+    streamerC.close();
     // Unmap after printing.
 
     // ===========================================================================
@@ -1611,12 +2552,50 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     double lastTime = glfwGetTime();
     float  fps      = 60.0f;
 
+    uiState.simulationTime = static_cast<double>(headerA.timestampUnix);
+    uiState.alpha = 0.0f;
+
+    FrameManager frameManager(
+        headerA.timestampUnix,
+        headerB.timestampUnix,
+        headerC.timestampUnix
+    );
+
+    const uint32_t totalFrames = 5;
+
+    // Shared queue between the loader thread and the main thread.
+    FrameLoadingQueue frameLoadingQueue;
+
+    // Start loading frames 3 and 4 in the background.
+    // Frames 0, 1, and 2 are already uploaded into GPU buffers.
+    std::thread loaderThread([&]()
+        {
+            frameLoadingWorker(
+                frameLoadingQueue,
+                3,
+                totalFrames - 3
+            );
+        });
+
+    // Next upload slot to use (round-robin).
+    uint32_t nextUploadSlot = 0;
+
+    // Holds a loaded frame until its GPU upload is successfully submitted.
+    LoadedFrame pendingFrame{};
+
+    bool hasPendingFrame = false; // the frame has arrived and is waiting for GPU upload.
+
+    uint32_t pendingFrameIndex = 0;
+    uint32_t pendingBufferIndex = 0;
+
+    bool waitingForLoadedFrame = false; // the next frame has been requested, but the loader hasn't supplied it yet.
+
     //keep the window open
     while (!glfwWindowShouldClose(window))
     {
         glfwPollEvents();
 
-        updatePlaybackAndUI(lastTime, fps, uiState, ui, camera, extend);
+        updatePlaybackAndUI(lastTime, fps, uiState, ui, camera, extend, frameManager);
 
         VkFence currentFence = VK_NULL_HANDLE;
         if (!acquireNextSwapchainImage(device, swapchain, frameSync, currentFrame, imageIndex, currentFence))
@@ -1637,6 +2616,256 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             continue;
         }
 
+        // Check whether the active frame pair has finished.
+        
+        // Check whether the active frame pair has reached its time boundary.
+        // Do not advance while another frame is waiting for upload.
+        if (uiState.isPlaying &&
+            !hasPendingFrame &&
+            !waitingForLoadedFrame &&
+            uiState.simulationTime >=
+            static_cast<double>(frameManager.getSecondFrame().timestamp))
+        {
+            const uint32_t lastFrameIndex = totalFrames - 1;
+
+            // Have we reached the final frame?
+            if (frameManager.getSecondFrame().frameIndex >= lastFrameIndex)
+            {
+                if (uiState.loopPlayback)
+                {
+                    std::cout << "\nRestarting simulation from Frame 0...\n";
+
+                    const std::array<FrameHeader, 3> headers =
+                        restoreInitialFrames(
+                            vkSetup,
+                            stagingBuffer0,
+                            stagingBuffer1,
+                            bufferA,
+                            bufferB,
+                            bufferC,
+                            particleCount
+                        );
+
+                    frameManager.reset(
+                        headers[0].timestampUnix,
+                        headers[1].timestampUnix,
+                        headers[2].timestampUnix
+                    );
+
+                    uiState.simulationTime =
+                        static_cast<double>(headers[0].timestampUnix);
+
+                    uiState.alpha = 0.0f;
+                    uiState.currentFrame = 0;
+
+                    // Clear any pending frame before restarting playback.
+                    pendingFrame = LoadedFrame{};
+                    hasPendingFrame = false;
+
+                    // Stop and join the previous loader thread.
+                    {
+                        std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
+                        frameLoadingQueue.stopRequested = true;
+                    }
+
+                    frameLoadingQueue.condition.notify_all();
+
+                    if (loaderThread.joinable())
+                        loaderThread.join();
+
+                    // Reset the queue for the next playback cycle.
+                    {
+                        std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
+
+                        while (!frameLoadingQueue.frames.empty())
+                            frameLoadingQueue.frames.pop();
+
+                        frameLoadingQueue.finished = false;
+                        frameLoadingQueue.stopRequested = false;
+                        frameLoadingQueue.loadingError = nullptr;
+                    }
+
+                    // Start a new loader for frames 3 and 4.
+                    loaderThread = std::thread([&]()
+                        {
+                            frameLoadingWorker(
+                                frameLoadingQueue,
+                                3,
+                                totalFrames - 3
+                            );
+                        });
+
+                    std::cout << "Simulation restarted successfully.\n";
+                }
+                else
+                {
+                    uiState.simulationTime =
+                        static_cast<double>(frameManager.getSecondFrame().timestamp);
+
+                    uiState.isPlaying = false;
+
+                    std::cout << "\nSimulation finished.\n";
+                }
+            }
+            else
+            {
+                std::cout << "\nAdvancing simulation frame pair...\n";
+
+                // Move to the next pair. Its two buffers already contain valid data.
+                frameManager.advancePair();
+
+                // Check whether another frame needs to be loaded.
+                if (frameManager.getSecondFrame().frameIndex < lastFrameIndex)
+                {
+                    // The third buffer is available for the next upload.
+                    pendingBufferIndex = frameManager.getAvailableBufferIndex();
+
+                    pendingFrameIndex =
+                        frameManager.getSecondFrame().frameIndex + 1;
+
+                    // Remember that we are waiting for this frame.
+                    waitingForLoadedFrame = true;
+                }
+            }
+        }
+
+        // --------------------------------------------------
+        // Check whether the background loader has produced
+        // the frame we are waiting for.
+        // --------------------------------------------------
+
+        if (waitingForLoadedFrame)
+        {
+            FrameLoadStatus loadStatus =
+                tryGetNextLoadedFrame(frameLoadingQueue, pendingFrame);
+
+            if (loadStatus == FrameLoadStatus::Ready)
+            {
+                if (pendingFrame.header.particleCount != particleCount)
+                {
+                    throw std::runtime_error(
+                        "Loaded frame particle count does not match GPU buffers!"
+                    );
+                }
+
+                hasPendingFrame = true;
+                waitingForLoadedFrame = false;
+
+                std::cout << "Frame "
+                    << pendingFrameIndex
+                    << " retrieved from background loader.\n";
+            }
+            else if (loadStatus == FrameLoadStatus::NotReady)
+            {
+                // Keep simulation time at the current frame boundary. This prevents interpolation from advancing beyond the
+                // available frames while we wait for the loader.
+                uiState.simulationTime = static_cast<double>(frameManager.getSecondFrame().timestamp);
+            }
+            else if (loadStatus == FrameLoadStatus::Finished)
+            {
+                throw std::runtime_error(
+                    "Background loader finished before the expected frame arrived!"
+                );
+            }
+        }
+
+        // --------------------------------------------------
+        // Attempt to upload a pending frame.
+        // This section runs on every loop iteration.
+        // --------------------------------------------------
+
+        if (hasPendingFrame)
+        {
+            // Select the destination GPU buffer.
+            VulkanBuffer* destinationBuffer = nullptr;
+
+            switch (pendingBufferIndex)
+            {
+            case 0: destinationBuffer = &bufferA; break;
+            case 1: destinationBuffer = &bufferB; break;
+            case 2: destinationBuffer = &bufferC; break;
+
+            default:
+                throw std::runtime_error("Invalid pending buffer index!");
+            }
+
+            // Check both upload slots without waiting.
+            uint32_t activeUploadSlot = nextUploadSlot;
+
+            VkResult status0 = vkSetup->getUploadFenceStatus(0);
+            VkResult status1 = vkSetup->getUploadFenceStatus(1);
+
+            activeUploadSlot = selectAvailableUploadSlot(
+                nextUploadSlot,
+                status0,
+                status1
+            );
+
+            bool uploadSlotAvailable =
+                activeUploadSlot < VulkanSetup::UPLOAD_SLOT_COUNT;
+
+            if (!uploadSlotAvailable)
+            {
+                std::cout << "Both upload slots are busy. "
+                    << "The pending frame will be retried later.\n";
+            }
+
+            // Upload only when a slot is available.
+            if (uploadSlotAvailable)
+            {
+                VulkanBuffer& activeStagingBuffer =
+                    (activeUploadSlot == 0) ? stagingBuffer0 : stagingBuffer1;
+
+                VkDeviceSize particleDataSize =
+                    static_cast<VkDeviceSize>(pendingFrame.particleData.size());
+
+                VkResult uploadResult = uploadParticleDataToGpu(
+                    vkSetup,
+                    activeUploadSlot,
+                    activeStagingBuffer,
+                    *destinationBuffer,
+                    pendingFrame.particleData.data(),
+                    particleDataSize,
+                    false
+                );
+
+                if (uploadResult == VK_SUCCESS)
+                {
+                    // Update metadata only after the upload was submitted.
+                    frameManager.setAvailableBufferFrame(
+                        pendingFrameIndex,
+                        pendingFrame.header.timestampUnix
+                    );
+
+                    std::cout << "Uploaded frame "
+                        << pendingFrameIndex
+                        << " into buffer "
+                        << pendingBufferIndex
+                        << " using slot "
+                        << activeUploadSlot
+                        << '\n';
+
+                    // Prepare the other slot for the next upload.
+                    nextUploadSlot = (activeUploadSlot + 1) % VulkanSetup::UPLOAD_SLOT_COUNT;
+
+                    // The pending frame is no longer needed.
+                    pendingFrame = LoadedFrame{};
+                    hasPendingFrame = false;
+                }
+                else if (uploadResult != VK_NOT_READY)
+                {
+                    throw std::runtime_error(
+                        "Failed to submit pending particle upload!"
+                    );
+                }
+            }
+        }
+
+        // Update interpolation values for the current active pair.
+        uiState.alpha = frameManager.getAlpha(uiState.simulationTime);
+
+        uiState.currentFrame = static_cast<int>(frameManager.getFirstFrame().frameIndex);
+
         processCameraInputAndUpdateBuffer(window, ui, camera, cameraBuffer);
 
         recordAndSubmitFrame(
@@ -1654,8 +2883,13 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             indicesBuffer,
             static_cast<uint32_t>(indices.size()),
             model,
-            particleBuffer,
-            static_cast<uint32_t>(particles.size()),
+
+            particleInterpolationCompute,
+            renderQueue,
+            particleCount,
+            uiState.alpha,
+            frameManager.getActivePairIndex(),
+
             ui,
             currentFrame,
             imageIndex,
@@ -1679,6 +2913,27 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             );
         }
         currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
+    }
+
+    // Request the loader thread to stop.
+    {
+        std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
+        frameLoadingQueue.stopRequested = true;
+    }
+
+    // Wake the worker if it is waiting for queue space.
+    frameLoadingQueue.condition.notify_all();
+
+    // Wait until the loader thread exits.
+    if (loaderThread.joinable())
+        loaderThread.join();
+
+    // Wait for all submitted GPU operations to finish before destroying resources.
+    VkResult result = vkDeviceWaitIdle(device);
+
+    if (result != VK_SUCCESS)
+    {
+        throw std::runtime_error("Failed to wait for Vulkan device idle during cleanup!");
     }
 
     cleanupRenderResources(
@@ -1738,7 +2993,32 @@ int runVisualizer()
     {
         //connect to the vulkan setup
         VulkanSetup vkSetup(extintionCount, extensions);
+
+        VkPhysicalDeviceProperties properties{};
+        vkGetPhysicalDeviceProperties(vkSetup.getPhysicalDevice(), &properties);
+        
+        std::cout << " \033[34m \n ";
+        std::cout
+            << "Maximum storage buffer range: "
+            << properties.limits.maxStorageBufferRange
+            << " bytes\n";
+
+        std::cout << "Maximum compute workgroup count X: "
+            << properties.limits.maxComputeWorkGroupCount[0] << '\n';
+
+        std::cout << "\n \033[0m";
+
         vkSetup.createCommandBuffers();
+
+        for (uint32_t slot = 0; slot < VulkanSetup::UPLOAD_SLOT_COUNT; ++slot)
+        {
+            if (!vkSetup.createUploadCommandBuffer(slot))
+                throw std::runtime_error("Failed to create upload command buffer!");
+
+            if (!vkSetup.createUploadFence(slot))
+                throw std::runtime_error("Failed to create upload fence!");
+        }
+
         vkSetup.createComputeCommandBuffers(1);
         draw(&vkSetup, window);
     }

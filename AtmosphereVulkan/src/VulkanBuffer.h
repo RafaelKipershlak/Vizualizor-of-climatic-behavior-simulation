@@ -72,7 +72,19 @@ class VulkanBuffer
         static uint32_t findMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties);
 
 
-        void copyTo(const void* data, VkDeviceSize dataSize, VkDeviceSize offset = 0);
+        /**
+         * @brief Copies CPU data into the persistently mapped buffer.
+         *
+         * @param data Source data to copy.
+         * @param dataSize Number of bytes to copy.
+         * @param offset Destination offset in bytes.
+         * @return true if the copy succeeds; otherwise, false.
+         */
+        bool copyTo(
+            const void* data,
+            VkDeviceSize dataSize,
+            VkDeviceSize offset = 0
+        );
 
         // Helper overload for std::vector
 

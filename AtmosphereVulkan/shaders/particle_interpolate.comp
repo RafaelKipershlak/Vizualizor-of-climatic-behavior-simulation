@@ -1,0 +1,102 @@
+
+#version 450
+
+struct Particle {
+    vec3 position;
+    float temperature;
+
+    vec3 velocity;
+    uint packedAttributes;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer InputA {
+    Particle particlesA[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputB {
+    Particle particlesB[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer Output {
+    Particle renderParticles[];
+};
+
+layout(push_constant) uniform ComputePushConstants {
+    float alpha;
+    uint particleCount;
+} pc;
+
+layout(local_size_x = 64) in;
+
+/**
+ * @brief Interpolates continuous packed attributes and selects the nearest phase.
+ *
+ * @param attributesA Packed attributes from the first frame.
+ * @param attributesB Packed attributes from the second frame.
+ * @param alpha       Interpolation factor between the two frames.
+ *
+ * @return The interpolated and repacked attributes.
+ */
+uint interpolatePackedAttributes(
+    uint attributesA,
+    uint attributesB,
+    float alpha)
+{
+    // Extract humidity (bits 0-7).
+    uint humidityA = attributesA & 0xFFu;
+    uint humidityB = attributesB & 0xFFu;
+
+    // Extract heat (bits 16-23).
+    uint heatA = (attributesA >> 16u) & 0xFFu;
+    uint heatB = (attributesB >> 16u) & 0xFFu;
+
+    // Interpolate humidity and heat independently.
+    uint humidity = uint(round(mix(
+        float(humidityA),
+        float(humidityB),
+        alpha
+    )));
+
+    uint heat = uint(round(mix(
+        float(heatA),
+        float(heatB),
+        alpha
+    )));
+
+    // Phase is categorical, so select the nearest frame.
+    uint phase = (alpha < 0.5)
+        ? ((attributesA >> 24u) & 0xFFu)
+        : ((attributesB >> 24u) & 0xFFu);
+
+    // Repack the attributes.
+    return (humidity & 0xFFu)
+         | ((heat & 0xFFu) << 16u)
+         | ((phase & 0xFFu) << 24u);
+}
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+
+    if (i >= pc.particleCount)
+        return;
+
+    Particle a = particlesA[i];
+    Particle b = particlesB[i];
+
+    Particle result;
+
+    float alpha = clamp(pc.alpha, 0.0, 1.0);
+
+    result.position = mix(a.position, b.position, alpha);
+    result.temperature = mix(a.temperature, b.temperature, alpha);
+    result.velocity = mix(a.velocity, b.velocity, alpha);
+
+    result.packedAttributes = interpolatePackedAttributes(
+        a.packedAttributes,
+        b.packedAttributes,
+        alpha
+    );
+
+    renderParticles[i] = result;
+}

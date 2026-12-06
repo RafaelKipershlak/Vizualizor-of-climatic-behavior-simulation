@@ -510,6 +510,7 @@ static int runConvertDatToBin(const fs::path& inDir, const fs::path& outDir,
         while (std::getline(ifs, line)) {
             if (!line.empty()) totalRows++;
         }
+
     }
 
     uint32_t totalOutputFrames = (totalRows + stride - 1) / stride;
