@@ -6,6 +6,9 @@ struct Particle {
     float temperature;
 
     vec3 velocity;
+    float internalEnergy;
+
+    uint typeIndex;
     uint packedAttributes;
 };
 
@@ -28,52 +31,43 @@ layout(push_constant) uniform ComputePushConstants {
 
 layout(local_size_x = 64) in;
 
-/**
- * @brief Interpolates continuous packed attributes and selects the nearest phase.
- *
- * @param attributesA Packed attributes from the first frame.
- * @param attributesB Packed attributes from the second frame.
- * @param alpha       Interpolation factor between the two frames.
- *
- * @return The interpolated and repacked attributes.
- */
+
 uint interpolatePackedAttributes(
     uint attributesA,
     uint attributesB,
     float alpha)
 {
-    // Extract humidity (bits 0-7).
-    uint humidityA = attributesA & 0xFFu;
-    uint humidityB = attributesB & 0xFFu;
+    // Extract the four 8-bit attributes.
+    float humidityA = float(attributesA & 0xFFu);
+    float humidityB = float(attributesB & 0xFFu);
 
-    // Extract heat (bits 16-23).
-    uint heatA = (attributesA >> 16u) & 0xFFu;
-    uint heatB = (attributesB >> 16u) & 0xFFu;
+    float cloudA = float((attributesA >> 8u) & 0xFFu);
+    float cloudB = float((attributesB >> 8u) & 0xFFu);
 
-    // Interpolate humidity and heat independently.
-    uint humidity = uint(round(mix(
-        float(humidityA),
-        float(humidityB),
-        alpha
-    )));
+    float latentA = float((attributesA >> 16u) & 0xFFu);
+    float latentB = float((attributesB >> 16u) & 0xFFu);
 
-    uint heat = uint(round(mix(
-        float(heatA),
-        float(heatB),
-        alpha
-    )));
+    uint phaseA = (attributesA >> 24u) & 0xFFu;
+    uint phaseB = (attributesB >> 24u) & 0xFFu;
 
-    // Phase is categorical, so select the nearest frame.
-    uint phase = (alpha < 0.5)
-        ? ((attributesA >> 24u) & 0xFFu)
-        : ((attributesB >> 24u) & 0xFFu);
+    // Interpolate continuous attributes.
+    uint humidity = uint(round(mix(humidityA, humidityB, alpha)));
+    uint cloud = uint(round(mix(cloudA, cloudB, alpha)));
+    uint latent = uint(round(mix(latentA, latentB, alpha)));
 
-    // Repack the attributes.
-    return (humidity & 0xFFu)
-         | ((heat & 0xFFu) << 16u)
-         | ((phase & 0xFFu) << 24u);
+    // Phase flags are categorical, so choose the nearest frame.
+    uint phase = (alpha < 0.5) ? phaseA : phaseB;
+
+    return humidity
+        | (cloud << 8u)
+        | (latent << 16u)
+        | (phase << 24u);
 }
 
+
+/**
+ * @brief Interpolates one particle per invocation between two simulation frames.
+ */
 void main()
 {
     uint i = gl_GlobalInvocationID.x;
@@ -91,6 +85,16 @@ void main()
     result.position = mix(a.position, b.position, alpha);
     result.temperature = mix(a.temperature, b.temperature, alpha);
     result.velocity = mix(a.velocity, b.velocity, alpha);
+
+    result.internalEnergy = mix(
+        a.internalEnergy,
+        b.internalEnergy,
+        alpha
+    );
+
+    result.typeIndex = (alpha < 0.5)
+        ? a.typeIndex
+        : b.typeIndex;
 
     result.packedAttributes = interpolatePackedAttributes(
         a.packedAttributes,

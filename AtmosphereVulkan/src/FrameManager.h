@@ -11,7 +11,7 @@ public:
     struct BufferFrame
     {
         uint32_t frameIndex;
-        uint64_t timestamp;
+        double timestamp;
     };
 
 private:
@@ -21,14 +21,24 @@ private:
     uint32_t activePairIndex = 0;
 
 public:
+    /**
+    * @brief Initializes the three GPU buffer frame records.
+    *
+    * @param frameIndex0 Metadata index of the first frame.
+    * @param timestamp0 Simulation timestamp of the first frame.
+    * @param frameIndex1 Metadata index of the second frame.
+    * @param timestamp1 Simulation timestamp of the second frame.
+    * @param frameIndex2 Metadata index of the third frame.
+    * @param timestamp2 Simulation timestamp of the third frame.
+    */
     FrameManager(
-        uint64_t timestamp0,
-        uint64_t timestamp1,
-        uint64_t timestamp2)
+        uint32_t frameIndex0, double timestamp0,
+        uint32_t frameIndex1, double timestamp1,
+        uint32_t frameIndex2, double timestamp2)
     {
-        bufferFrames[0] = { 0, timestamp0 };
-        bufferFrames[1] = { 1, timestamp1 };
-        bufferFrames[2] = { 2, timestamp2 };
+        bufferFrames[0] = { frameIndex0, timestamp0 };
+        bufferFrames[1] = { frameIndex1, timestamp1 };
+        bufferFrames[2] = { frameIndex2, timestamp2 };
     }
 
     uint32_t getActivePairIndex() const
@@ -69,7 +79,7 @@ public:
     */
     void setAvailableBufferFrame(
         uint32_t frameIndex,
-        uint64_t timestamp)
+        double timestamp)
     {
         // Find the buffer not used by the active pair.
         uint32_t bufferIndex = getAvailableBufferIndex();
@@ -117,20 +127,23 @@ public:
     }
 
     /**
-    * @brief Resets the frame manager to its initial three-frame arrangement.
-    *
-    * @param timestamp0 Timestamp of Frame 0.
-    * @param timestamp1 Timestamp of Frame 1.
-    * @param timestamp2 Timestamp of Frame 2.
-    */
+     * @brief Resets the frame manager to the supplied initial frame arrangement.
+     *
+     * @param frameIndex0 Metadata index of the first frame.
+     * @param timestamp0 Simulation timestamp of the first frame.
+     * @param frameIndex1 Metadata index of the second frame.
+     * @param timestamp1 Simulation timestamp of the second frame.
+     * @param frameIndex2 Metadata index of the third frame.
+     * @param timestamp2 Simulation timestamp of the third frame.
+     */
     void reset(
-        uint64_t timestamp0,
-        uint64_t timestamp1,
-        uint64_t timestamp2)
+        uint32_t frameIndex0, double timestamp0,
+        uint32_t frameIndex1, double timestamp1,
+        uint32_t frameIndex2, double timestamp2)
     {
-        bufferFrames[0] = { 0, timestamp0 };
-        bufferFrames[1] = { 1, timestamp1 };
-        bufferFrames[2] = { 2, timestamp2 };
+        bufferFrames[0] = { frameIndex0, timestamp0 };
+        bufferFrames[1] = { frameIndex1, timestamp1 };
+        bufferFrames[2] = { frameIndex2, timestamp2 };
 
         activePairIndex = 0;
     }

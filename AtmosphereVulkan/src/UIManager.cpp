@@ -418,6 +418,12 @@ void UIManager::drawLayersPanel(UIState& state, float topY, float bottomH, float
 // =========================================================================
 // Panel 5: Bottom Spatio-Temporal Timeline & Playback Controls
 // =========================================================================
+/**
+ * @brief Draws the timeline, playback controls, and simulation timing settings.
+ *
+ * @param state    UI state containing playback and timeline settings.
+ * @param bottomH  Height reserved for the bottom timeline panel.
+ */
 void UIManager::drawTimelinePanel(UIState& state, float bottomH)
 {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -456,7 +462,7 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
 
         // Responsive scrub track
         ImGui::SameLine(0.0f, 16.0f);
-        float rightControlsW = 148.0f;
+        float rightControlsW = 300.0f;
         float trackW = std::max(120.0f, ImGui::GetContentRegionAvail().x - rightControlsW);
         ImVec2 trackPos = ImGui::GetCursorScreenPos();
         float trackMidY = trackPos.y + 13.0f;
@@ -523,6 +529,27 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
             state.loopPlayback = !state.loopPlayback;
         if (wasLooping)
             ImGui::PopStyleColor();
+        
+        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::TextUnformatted("s/frame");
+
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::SetNextItemWidth(90.0f);
+
+        ImGui::InputFloat(
+            "##SecondsPerFrame",
+            &state.secondsPerFrame,
+            0.1f,
+            1.0f,
+            "%.1f"
+        );
+
+        // Keep the value within the supported range.
+        state.secondsPerFrame = std::clamp(
+            state.secondsPerFrame,
+            0.1f,
+            120.0f
+        );
     }
     ImGui::End();
 }

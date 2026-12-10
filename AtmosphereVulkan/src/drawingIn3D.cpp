@@ -35,6 +35,8 @@
 #include <thread>
 #include <exception>
 #include <utility>
+#include <nlohmann/json.hpp>
+#include <limits>
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -220,14 +222,16 @@ static GraphicsPipeline createParticlePipeline(
     VkFormat depthFormat,
     VkDescriptorSetLayout cameraDescriptorSetLayout)
 {
+    auto bindingDescription = ParticleVertexInput::getBindingDescription();
     std::vector<VkVertexInputBindingDescription> particleBindings = {
-        EarthVertex::getBindingDescription()
+       bindingDescription
     };
 
-    auto particleAttrs = EarthVertex::getAttributeDescriptions();
+    auto attributeDescriptions = ParticleVertexInput::getAttributeDescriptions();
+
     std::vector<VkVertexInputAttributeDescription> particleAttributes(
-        particleAttrs.begin(),
-        particleAttrs.end()
+        attributeDescriptions.begin(),
+        attributeDescriptions.end()
     );
 
     GraphicsPipelineConfig particleConfig{};
@@ -553,13 +557,47 @@ struct LoadedFrame
 };
 
 /**
+ * @brief Stores the metadata of one frame in a recording.
+ */
+struct RecordingFrameInfo {
+    std::string file;
+    uint32_t frameIndex = 0;
+    double simulationTime = 0.0;
+    double rotationAngle = 0.0;
+};
+
+/**
+ * @brief Holds a loaded particle frame together with its recording metadata.
+ */
+struct QueuedFrame
+{
+    LoadedFrame loadedFrame;
+    RecordingFrameInfo metadata;
+};
+
+/**
+ * @brief Stores the metadata shared by all frames in a recording.
+ */
+struct RecordingMetadata {
+    uint32_t version = 0;
+    uint32_t particleCount = 0;
+
+    float radius = 0.0f;
+    float height = 0.0f;
+
+    std::string coordinateSystem;
+
+    std::vector<RecordingFrameInfo> frames;
+};
+
+/**
  * @brief Thread-safe queue for transferring loaded frames to the main thread.
  */
 struct FrameLoadingQueue
 {
     static constexpr size_t MAX_QUEUED_FRAMES = 2;
 
-    std::queue<LoadedFrame> frames;
+    std::queue<QueuedFrame> frames;
 
     std::mutex mutex;
     std::condition_variable condition;
@@ -576,6 +614,167 @@ enum class FrameLoadStatus
     Finished
 };
 
+/**
+ * @brief Loads and validates the metadata of a particle recording.
+ *
+ * Reads metadata.json from the specified recording directory and
+ * populates the recording metadata structure.
+ *
+ * @param recordingDirectory Directory containing metadata.json.
+ * @param metadata Receives the loaded recording metadata.
+ * @param error Receives an error description if loading fails.
+ * @return true if the metadata was loaded and validated successfully;
+ *         false otherwise.
+ */
+static bool loadRecordingMetadata(
+    const std::filesystem::path& recordingDirectory,
+    RecordingMetadata& metadata,
+    std::string& error)
+{
+    const auto metadataPath = recordingDirectory / "metadata.json";
+
+    std::ifstream file(metadataPath);
+
+    if (!file.is_open()) {
+        error = "Could not open metadata.json.";
+        return false;
+    }
+
+    try {
+        nlohmann::json jsonData;
+        file >> jsonData;
+
+        if (!jsonData.is_object()) {
+            error = "Metadata root must be a JSON object.";
+            return false;
+        }
+
+        if (!jsonData.contains("version") ||
+            !jsonData.contains("particleCount") ||
+            !jsonData.contains("radius") ||
+            !jsonData.contains("height") ||
+            !jsonData.contains("coordinateSystem") ||
+            !jsonData.contains("frameCount") ||
+            !jsonData.contains("frames")) {
+            error = "Metadata is missing required fields.";
+            return false;
+        }
+
+        if (jsonData["version"] != 2) {
+            error = "Unsupported recording metadata version.";
+            return false;
+        }
+
+        if (!jsonData["particleCount"].is_number_unsigned() ||
+            !jsonData["radius"].is_number() ||
+            !jsonData["height"].is_number() ||
+            !jsonData["coordinateSystem"].is_string() ||
+            !jsonData["frameCount"].is_number_unsigned() ||
+            !jsonData["frames"].is_array()) {
+            error = "Metadata contains fields with invalid types.";
+            return false;
+        }
+
+        RecordingMetadata loaded{};
+
+        loaded.version = jsonData["version"].get<uint32_t>();
+        loaded.particleCount =
+            jsonData["particleCount"].get<uint32_t>();
+
+        loaded.radius = jsonData["radius"].get<float>();
+        loaded.height = jsonData["height"].get<float>();
+
+        loaded.coordinateSystem =
+            jsonData["coordinateSystem"].get<std::string>();
+
+        const uint32_t declaredFrameCount =
+            jsonData["frameCount"].get<uint32_t>();
+
+        if (loaded.particleCount == 0 ||
+            !std::isfinite(loaded.radius) ||
+            !std::isfinite(loaded.height) ||
+            loaded.radius <= 0.0f ||
+            loaded.height <= 0.0f) {
+            error = "Invalid particle count, radius, or height.";
+            return false;
+        }
+
+        if (loaded.coordinateSystem != "Vulkan (x, -z, y)") {
+            error = "Unexpected recording coordinate system.";
+            return false;
+        }
+
+        if (declaredFrameCount == 0 ||
+            declaredFrameCount != jsonData["frames"].size()) {
+            error = "Frame count does not match the frames array.";
+            return false;
+        }
+
+        for (const auto& frameJson : jsonData["frames"]) {
+            if (!frameJson.is_object() ||
+                !frameJson.contains("file") ||
+                !frameJson.contains("frameIndex") ||
+                !frameJson.contains("simulationTime") ||
+                !frameJson.contains("rotationAngle")) {
+                error = "A frame entry is missing required fields.";
+                return false;
+            }
+
+            if (!frameJson["file"].is_string() ||
+                !frameJson["frameIndex"].is_number_unsigned() ||
+                !frameJson["simulationTime"].is_number() ||
+                !frameJson["rotationAngle"].is_number()) {
+                error = "A frame entry contains invalid field types.";
+                return false;
+            }
+
+            RecordingFrameInfo frame{};
+
+            frame.file = frameJson["file"].get<std::string>();
+            frame.frameIndex =
+                frameJson["frameIndex"].get<uint32_t>();
+            frame.simulationTime =
+                frameJson["simulationTime"].get<double>();
+            frame.rotationAngle =
+                frameJson["rotationAngle"].get<double>();
+
+            const std::filesystem::path framePath(frame.file);
+
+            if (frame.file.empty() ||
+                framePath.is_absolute() ||
+                framePath.has_parent_path() ||
+                !std::isfinite(frame.simulationTime) ||
+                !std::isfinite(frame.rotationAngle)) {
+                error = "Invalid frame filename or metadata values.";
+                return false;
+            }
+
+            if (!loaded.frames.empty()) {
+                const auto& previous = loaded.frames.back();
+
+                if (frame.frameIndex <= previous.frameIndex ||
+                    frame.simulationTime <= previous.simulationTime) {
+                    error = "Frame indices and simulation times must increase.";
+                    return false;
+                }
+            }
+
+            loaded.frames.push_back(std::move(frame));
+        }
+
+        metadata = std::move(loaded);
+        return true;
+    }
+    catch (const nlohmann::json::exception& e) {
+        error = std::string("Invalid metadata JSON: ") + e.what();
+        return false;
+    }
+    catch (const std::exception& e) {
+        error = std::string("Failed to load recording metadata: ") + e.what();
+        return false;
+    }
+}
+
 static const char* mapAndValidateParticleFrame(
     MmapStreamer& particleStreamer,
     const char* filepath,
@@ -583,7 +782,7 @@ static const char* mapAndValidateParticleFrame(
     VkDeviceSize& particleDataSize)
 {
     constexpr uint32_t FRAME_FILE_MAGIC = 0x434C494D; // "CLIM"
-    constexpr uint32_t FRAME_FILE_VERSION = 1;
+    constexpr uint32_t FRAME_FILE_VERSION = 2;
 
     if (!particleStreamer.open(filepath))
     {
@@ -636,7 +835,7 @@ static const char* mapAndValidateParticleFrame(
     }
 
     std::cout << "Particle frame timestamp: "
-        << frameHeader.timestampUnix << '\n';
+        << frameHeader.simulationTime << '\n';
 
     std::cout << "Particle count: "
         << frameHeader.particleCount << '\n';
@@ -685,10 +884,12 @@ static LoadedFrame loadParticleFrame(const char* filepath)
 
 
 /**
- * @brief Loads a sequence of particle frames and places them in the shared queue.
+ * @brief Loads a sequence of particle frames using recording metadata
+ *        and places them in the shared queue.
  *
  * @param loadingQueue Thread-safe queue receiving the loaded frames.
- * @param firstFrameIndex Index of the first frame to load.
+ * @param recordingMetadata Metadata describing the recording's frames.
+ * @param firstFrameIndex Index of the first metadata frame to load.
  * @param frameCount Number of consecutive frames to load.
  *
  * @throws No exceptions escape this function; loading errors are stored
@@ -696,6 +897,7 @@ static LoadedFrame loadParticleFrame(const char* filepath)
  */
 static void frameLoadingWorker(
     FrameLoadingQueue& loadingQueue,
+    const RecordingMetadata& recordingMetadata,
     uint32_t firstFrameIndex,
     uint32_t frameCount)
 {
@@ -710,18 +912,22 @@ static void frameLoadingWorker(
                     break;
             }
 
-            uint32_t frameIndex = firstFrameIndex + i;
+            uint32_t streamingIndex = firstFrameIndex + i;
 
-            char filepath[64];
-            std::snprintf(
-                filepath,
-                sizeof(filepath),
-                "data/frame_%06u.bin",
-                frameIndex
-            );
+            // Ensure the requested frame exists in the recording metadata.
+            if (streamingIndex >= recordingMetadata.frames.size())
+                throw std::runtime_error("Frame index exceeds recording metadata.");
+
+            // Get the frame's filename from the recording metadata.
+            const auto& frameMetadata =
+                recordingMetadata.frames[streamingIndex];
 
             // Load and validate the frame.
-            LoadedFrame loadedFrame = loadParticleFrame(filepath);
+            const std::string filepath =
+                (std::filesystem::path("data") / frameMetadata.file).string();
+
+            LoadedFrame loadedFrame =
+                loadParticleFrame(filepath.c_str());
 
             // Transfer ownership of the frame into the shared queue.
             {
@@ -738,7 +944,12 @@ static void frameLoadingWorker(
                 if (loadingQueue.stopRequested)
                     break;
 
-                loadingQueue.frames.push(std::move(loadedFrame));
+                QueuedFrame queuedFrame{};
+
+                queuedFrame.loadedFrame = std::move(loadedFrame);
+                queuedFrame.metadata = frameMetadata;
+
+                loadingQueue.frames.push(std::move(queuedFrame));
             }
 
             // Notify the main thread that a frame is available.
@@ -775,7 +986,7 @@ static void frameLoadingWorker(
  */
 static bool getNextLoadedFrame(
     FrameLoadingQueue& loadingQueue,
-    LoadedFrame& loadedFrame)
+    QueuedFrame& queuedFrame)
 {
     std::unique_lock<std::mutex> lock(loadingQueue.mutex);
 
@@ -795,7 +1006,7 @@ static bool getNextLoadedFrame(
     }
 
     // Transfer ownership of the next frame to the caller.
-    loadedFrame = std::move(loadingQueue.frames.front());
+    queuedFrame = std::move(loadingQueue.frames.front());
     loadingQueue.frames.pop();
 
     // Release the lock before notifying the worker.
@@ -822,7 +1033,7 @@ static bool getNextLoadedFrame(
  */
 static FrameLoadStatus tryGetNextLoadedFrame(
     FrameLoadingQueue& loadingQueue,
-    LoadedFrame& loadedFrame)
+    QueuedFrame& queuedFrame)
 {
     std::unique_lock<std::mutex> lock(loadingQueue.mutex);
 
@@ -841,7 +1052,7 @@ static FrameLoadStatus tryGetNextLoadedFrame(
     }
 
     // Transfer ownership of the next frame to the caller.
-    loadedFrame = std::move(loadingQueue.frames.front());
+    queuedFrame = std::move(loadingQueue.frames.front());
     loadingQueue.frames.pop();
 
     // Release the lock before notifying the worker.
@@ -1016,15 +1227,16 @@ static FrameHeader uploadFrameToBuffer(
 /**
  * @brief Restores the initial three particle frames to their GPU buffers.
  *
- * Uses two upload slots and their corresponding staging buffers.
+ * Uses the recording metadata to identify the initial frame indices.
  *
  * @param vkSetup Vulkan setup object managing upload resources.
  * @param stagingBuffer0 Staging buffer for upload slot 0.
  * @param stagingBuffer1 Staging buffer for upload slot 1.
- * @param bufferA GPU buffer receiving frame 0.
- * @param bufferB GPU buffer receiving frame 1.
- * @param bufferC GPU buffer receiving frame 2.
+ * @param bufferA GPU buffer receiving the first frame.
+ * @param bufferB GPU buffer receiving the second frame.
+ * @param bufferC GPU buffer receiving the third frame.
  * @param particleCount Expected number of particles in each frame.
+ * @param metadata Recording metadata containing the initial frame indices.
  * @return Headers for the three restored frames.
  * @throws std::runtime_error if loading, validation, or uploading fails.
  */
@@ -1035,18 +1247,25 @@ static std::array<FrameHeader, 3> restoreInitialFrames(
     VulkanBuffer& bufferA,
     VulkanBuffer& bufferB,
     VulkanBuffer& bufferC,
-    uint32_t particleCount)
+    uint32_t particleCount,
+    const RecordingMetadata& metadata)
 {
+    if (metadata.frames.size() < 3)
+        throw std::runtime_error("At least three frames are required.");
+
     std::array<FrameHeader, 3> headers{};
 
-    // Upload frame 0 using slot 0.
-    headers[0] = uploadFrameToBuffer(vkSetup, 0, stagingBuffer0, bufferA, 0, particleCount);
+    headers[0] = uploadFrameToBuffer(
+        vkSetup, 0, stagingBuffer0, bufferA,
+        metadata.frames[0].frameIndex, particleCount);
 
-    // Upload frame 1 using slot 1.
-    headers[1] = uploadFrameToBuffer(vkSetup, 1, stagingBuffer1, bufferB, 1, particleCount);
+    headers[1] = uploadFrameToBuffer(
+        vkSetup, 1, stagingBuffer1, bufferB,
+        metadata.frames[1].frameIndex, particleCount);
 
-    // Reuse slot 0 for frame 2.
-    headers[2] = uploadFrameToBuffer(vkSetup, 0, stagingBuffer0, bufferC, 2, particleCount);
+    headers[2] = uploadFrameToBuffer(
+        vkSetup, 0, stagingBuffer0, bufferC,
+        metadata.frames[2].frameIndex, particleCount);
 
     return headers;
 }
@@ -1444,8 +1663,8 @@ static void recreateSwapchain(
 
 static float calculateFrameAlpha(
     double simulationTime,
-    uint64_t timestampA,
-    uint64_t timestampB)
+    double timestampA,
+    double timestampB)
 {
     if (timestampB <= timestampA)
         throw std::runtime_error("Invalid frame timestamps.");
@@ -1459,16 +1678,15 @@ static float calculateFrameAlpha(
 
 
 /**
- * @brief Updates simulation playback, calculates the interpolation alpha
- *        for the active frame pair, updates the UI, and handles camera reset.
+ * @brief Updates playback time, interpolation alpha, UI, and camera reset state.
  *
- * @param lastTime      Previous time returned by glfwGetTime().
+ * @param lastTime      Previous wall-clock time.
  * @param fps           Smoothed frames-per-second value.
- * @param uiState       Current simulation and UI state.
- * @param ui            UI manager used to render the interface.
- * @param camera        Camera that may be reset by a UI request.
- * @param extend        Current rendering surface extent.
- * @param frameManager  Manages the currently active simulation frame pair.
+ * @param uiState       Current UI and playback state.
+ * @param ui            UI manager used to draw the interface.
+ * @param camera        Camera that can be reset by the UI.
+ * @param extend        Current framebuffer dimensions.
+ * @param frameManager  Metadata manager for the active interpolation pair.
  */
 static void updatePlaybackAndUI(
     double& lastTime,
@@ -1489,8 +1707,31 @@ static void updatePlaybackAndUI(
 
     if (uiState.isPlaying)
     {
+        const auto& firstFrame = frameManager.getFirstFrame();
+        const auto& secondFrame = frameManager.getSecondFrame();
+
+        const double frameIndexDelta =
+            static_cast<double>(secondFrame.frameIndex) -
+            static_cast<double>(firstFrame.frameIndex);
+
+        const double timestampDelta =
+            secondFrame.timestamp - firstFrame.timestamp;
+
+        if (frameIndexDelta <= 0.0 ||
+            timestampDelta <= 0.0 ||
+            uiState.secondsPerFrame <= 0.0f)
+        {
+            throw std::runtime_error("Invalid playback timing configuration.");
+        }
+
+        const double simulationUnitsPerSecond =
+            timestampDelta /
+            (frameIndexDelta * static_cast<double>(uiState.secondsPerFrame));
+
         uiState.simulationTime +=
-            deltaTime * uiState.playbackSpeed;
+            static_cast<double>(deltaTime) *
+            simulationUnitsPerSecond *
+            static_cast<double>(uiState.playbackSpeed);
     }
 
     // Calculate alpha using the currently active frame pair.
@@ -2192,6 +2433,24 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         iBufferSize
     );
 
+    const std::filesystem::path recordingDirectory = "data";
+
+    RecordingMetadata recordingMetadata{};
+    std::string metadataError;
+
+    if (!loadRecordingMetadata(
+        recordingDirectory,
+        recordingMetadata,
+        metadataError)) {
+        throw std::runtime_error(
+            "Failed to load recording metadata: " + metadataError);
+    }
+
+    if (recordingMetadata.frames.size() < 3) {
+        throw std::runtime_error(
+            "Recording must contain at least three frames.");
+    }
+
     // ============================================
     // Step A - Map and validate the particle frame
     // ============================================
@@ -2207,23 +2466,32 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     VkDeviceSize dataSizeB = 0;
     VkDeviceSize dataSizeC = 0;
 
+    const std::string framePathA =
+        (recordingDirectory / recordingMetadata.frames[0].file).string();
+
+    const std::string framePathB =
+        (recordingDirectory / recordingMetadata.frames[1].file).string();
+
+    const std::string framePathC =
+        (recordingDirectory / recordingMetadata.frames[2].file).string();
+
     const char* dataA = mapAndValidateParticleFrame(
         streamerA,
-        "data/frame_000000.bin",
+        framePathA.c_str(),
         headerA,
         dataSizeA
     );
 
     const char* dataB = mapAndValidateParticleFrame(
         streamerB,
-        "data/frame_000001.bin",
+        framePathB.c_str(),
         headerB,
         dataSizeB
     );
 
     const char* dataC = mapAndValidateParticleFrame(
         streamerC,
-        "data/frame_000002.bin",
+        framePathC.c_str(),
         headerC,
         dataSizeC
     );
@@ -2235,13 +2503,18 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         throw std::runtime_error("Particle counts do not match.");
     }
 
+    if (headerA.particleCount != recordingMetadata.particleCount) {
+        throw std::runtime_error(
+            "Particle count in metadata does not match binary frames.");
+    }
+
     if (dataSizeA != dataSizeB || dataSizeC != dataSizeA)
     {
         std::cout << "\033[31m Particle data sizes do not match!\n";
         throw std::runtime_error("Particle data sizes do not match.");
     }
 
-    if (headerB.timestampUnix <= headerA.timestampUnix || headerC.timestampUnix <= headerB.timestampUnix)
+    if (headerB.simulationTime <= headerA.simulationTime || headerC.simulationTime <= headerB.simulationTime)
     {
         std::cout << "\033[31m Frame timestamps are not increasing!\n";
         throw std::runtime_error("Frame timestamps are not increasing.");
@@ -2387,139 +2660,6 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         dataSizeC,
         true
     );
-
-    // =======================================================
-    // REMOVE AFTER TESTING - Upload Slot Diagnostic Test
-    // =======================================================
-
-    // 1. Wait for the three initial uploads to finish.
-    // This is only for the diagnostic test, not normal runtime.
-    VkResult idleResult = vkDeviceWaitIdle(device);
-
-    if (idleResult != VK_SUCCESS)
-    {
-        throw std::runtime_error(
-            "Failed to wait for device idle before upload-slot test!"
-        );
-    }
-
-    // 2. Create two temporary destination buffers.
-    // These are separate from bufferA, bufferB, and bufferC.
-    VulkanBuffer testBuffer0(
-        device,
-        physicalDevice,
-        dataSizeA,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        MemoryType::GpuOnly
-    );
-
-    VulkanBuffer testBuffer1(
-        device,
-        physicalDevice,
-        dataSizeA,
-        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-        MemoryType::GpuOnly
-    );
-
-    // 3. Submit an upload using slot 0.
-    VkResult testResult0 = uploadParticleDataToGpu(
-        vkSetup,
-        0,
-        stagingBuffer0,
-        testBuffer0,
-        dataA,
-        dataSizeA,
-        false
-    );
-
-    if (testResult0 != VK_SUCCESS)
-    {
-        throw std::runtime_error("Upload-slot test: slot 0 submission failed!");
-    }
-
-    // 4. Immediately submit another upload using slot 1.
-    VkResult testResult1 = uploadParticleDataToGpu(
-        vkSetup,
-        1,
-        stagingBuffer1,
-        testBuffer1,
-        dataB,
-        dataSizeB,
-        false
-    );
-
-    if (testResult1 != VK_SUCCESS)
-    {
-        throw std::runtime_error("Upload-slot test: slot 1 submission failed!");
-    }
-
-    // 5. Check both upload fences without waiting.
-    VkResult status0 = vkSetup->getUploadFenceStatus(0);
-    VkResult status1 = vkSetup->getUploadFenceStatus(1);
-
-    std::cout
-        << "\n========== UPLOAD SLOT DIAGNOSTIC ==========\n"
-        << "Slot 0: " << status0
-        << (status0 == VK_SUCCESS ? " (Completed)" :
-            status0 == VK_NOT_READY ? " (Busy)" : " (Error)")
-        << "\n"
-        << "Slot 1: " << status1
-        << (status1 == VK_SUCCESS ? " (Completed)" :
-            status1 == VK_NOT_READY ? " (Busy)" : " (Error)")
-        << "\n============================================\n";
-
-    // 6. Test the scheduler's slot-selection logic using simulated statuses.
-
-    std::cout << "\n========== SLOT SELECTION LOGIC TEST ==========\n";
-
-    // Test 1: Preferred slot busy, alternative available.
-    uint32_t testSelection1 = selectAvailableUploadSlot(
-        0,
-        VK_NOT_READY,
-        VK_SUCCESS
-    );
-
-    std::cout << "Test 1 - Expected slot 1, selected: "
-        << testSelection1 << '\n';
-
-    // Test 2: Both slots busy.
-    uint32_t testSelection2 = selectAvailableUploadSlot(
-        0,
-        VK_NOT_READY,
-        VK_NOT_READY
-    );
-
-    std::cout << "Test 2 - Expected no available slot, selected: "
-        << testSelection2 << '\n';
-
-    // Test 3: Preferred slot available.
-    uint32_t testSelection3 = selectAvailableUploadSlot(
-        0,
-        VK_SUCCESS,
-        VK_NOT_READY
-    );
-
-    std::cout << "Test 3 - Expected slot 0, selected: "
-        << testSelection3 << '\n';
-
-    std::cout << "===============================================\n";
-   
-    // 7. Wait for the diagnostic uploads to finish
-    // before continuing with normal rendering.
-    idleResult = vkDeviceWaitIdle(device);
-
-    if (idleResult != VK_SUCCESS)
-    {
-        throw std::runtime_error(
-            "Failed to wait for diagnostic uploads to finish!"
-        );
-    }
-
-    // =======================================================
-    // END OF REMOVE AFTER TESTING
-    // =======================================================
     
     // We no longer need the mapped file.
     streamerA.close();
@@ -2552,16 +2692,19 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     double lastTime = glfwGetTime();
     float  fps      = 60.0f;
 
-    uiState.simulationTime = static_cast<double>(headerA.timestampUnix);
+    uiState.simulationTime = static_cast<double>(headerA.simulationTime);
     uiState.alpha = 0.0f;
 
     FrameManager frameManager(
-        headerA.timestampUnix,
-        headerB.timestampUnix,
-        headerC.timestampUnix
+        recordingMetadata.frames[0].frameIndex,
+        headerA.simulationTime,
+        recordingMetadata.frames[1].frameIndex,
+        headerB.simulationTime,
+        recordingMetadata.frames[2].frameIndex,
+        headerC.simulationTime
     );
 
-    const uint32_t totalFrames = 5;
+    const uint32_t totalFrames = static_cast<uint32_t>(recordingMetadata.frames.size());
 
     // Shared queue between the loader thread and the main thread.
     FrameLoadingQueue frameLoadingQueue;
@@ -2572,6 +2715,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         {
             frameLoadingWorker(
                 frameLoadingQueue,
+                recordingMetadata,
                 3,
                 totalFrames - 3
             );
@@ -2581,7 +2725,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     uint32_t nextUploadSlot = 0;
 
     // Holds a loaded frame until its GPU upload is successfully submitted.
-    LoadedFrame pendingFrame{};
+    QueuedFrame pendingFrame{};
 
     bool hasPendingFrame = false; // the frame has arrived and is waiting for GPU upload.
 
@@ -2626,7 +2770,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             uiState.simulationTime >=
             static_cast<double>(frameManager.getSecondFrame().timestamp))
         {
-            const uint32_t lastFrameIndex = totalFrames - 1;
+            const uint32_t lastFrameIndex = recordingMetadata.frames.back().frameIndex;
 
             // Have we reached the final frame?
             if (frameManager.getSecondFrame().frameIndex >= lastFrameIndex)
@@ -2643,23 +2787,27 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                             bufferA,
                             bufferB,
                             bufferC,
-                            particleCount
+                            particleCount,
+                            recordingMetadata
                         );
 
                     frameManager.reset(
-                        headers[0].timestampUnix,
-                        headers[1].timestampUnix,
-                        headers[2].timestampUnix
+                        recordingMetadata.frames[0].frameIndex,
+                        headers[0].simulationTime,
+                        recordingMetadata.frames[1].frameIndex,
+                        headers[1].simulationTime,
+                        recordingMetadata.frames[2].frameIndex,
+                        headers[2].simulationTime
                     );
 
                     uiState.simulationTime =
-                        static_cast<double>(headers[0].timestampUnix);
+                        static_cast<double>(headers[0].simulationTime);
 
                     uiState.alpha = 0.0f;
                     uiState.currentFrame = 0;
 
                     // Clear any pending frame before restarting playback.
-                    pendingFrame = LoadedFrame{};
+                    pendingFrame = QueuedFrame{};
                     hasPendingFrame = false;
 
                     // Stop and join the previous loader thread.
@@ -2690,6 +2838,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                         {
                             frameLoadingWorker(
                                 frameLoadingQueue,
+                                recordingMetadata,
                                 3,
                                 totalFrames - 3
                             );
@@ -2711,20 +2860,51 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             {
                 std::cout << "\nAdvancing simulation frame pair...\n";
 
-                // Move to the next pair. Its two buffers already contain valid data.
+                // Move to the next pair.
                 frameManager.advancePair();
 
-                // Check whether another frame needs to be loaded.
-                if (frameManager.getSecondFrame().frameIndex < lastFrameIndex)
+                // Find the metadata position of the new second frame.
+                auto currentFrameIterator = std::find_if(
+                    recordingMetadata.frames.begin(),
+                    recordingMetadata.frames.end(),
+                    [&](const RecordingFrameInfo& frame)
+                    {
+                        return frame.frameIndex ==
+                            frameManager.getSecondFrame().frameIndex;
+                    }
+                );
+
+                if (currentFrameIterator == recordingMetadata.frames.end())
                 {
-                    // The third buffer is available for the next upload.
-                    pendingBufferIndex = frameManager.getAvailableBufferIndex();
+                    throw std::runtime_error(
+                        "Active frame was not found in recording metadata."
+                    );
+                }
+
+                const uint32_t currentMetadataPosition =
+                    static_cast<uint32_t>(
+                        std::distance(
+                            recordingMetadata.frames.begin(),
+                            currentFrameIterator
+                        )
+                        );
+
+                const uint32_t nextMetadataPosition =
+                    currentMetadataPosition + 1;
+
+                // Only request another frame if one actually exists.
+                if (nextMetadataPosition < totalFrames)
+                {
+                    pendingBufferIndex =
+                        frameManager.getAvailableBufferIndex();
 
                     pendingFrameIndex =
-                        frameManager.getSecondFrame().frameIndex + 1;
+                        recordingMetadata.frames[nextMetadataPosition].frameIndex;
 
-                    // Remember that we are waiting for this frame.
                     waitingForLoadedFrame = true;
+
+                    std::cout << "Requesting frame "
+                        << pendingFrameIndex << " from background loader.\n";
                 }
             }
         }
@@ -2741,7 +2921,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
             if (loadStatus == FrameLoadStatus::Ready)
             {
-                if (pendingFrame.header.particleCount != particleCount)
+                if (pendingFrame.loadedFrame.header.particleCount != particleCount)
                 {
                     throw std::runtime_error(
                         "Loaded frame particle count does not match GPU buffers!"
@@ -2757,9 +2937,15 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             }
             else if (loadStatus == FrameLoadStatus::NotReady)
             {
-                // Keep simulation time at the current frame boundary. This prevents interpolation from advancing beyond the
-                // available frames while we wait for the loader.
-                uiState.simulationTime = static_cast<double>(frameManager.getSecondFrame().timestamp);
+                // Allow playback to continue through the currently available pair.
+                // Only pause at its boundary if the next frame is still loading.
+                const double boundaryTime =
+                    frameManager.getSecondFrame().timestamp;
+
+                if (uiState.simulationTime > boundaryTime)
+                {
+                    uiState.simulationTime = boundaryTime;
+                }
             }
             else if (loadStatus == FrameLoadStatus::Finished)
             {
@@ -2817,14 +3003,14 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                     (activeUploadSlot == 0) ? stagingBuffer0 : stagingBuffer1;
 
                 VkDeviceSize particleDataSize =
-                    static_cast<VkDeviceSize>(pendingFrame.particleData.size());
+                    static_cast<VkDeviceSize>(pendingFrame.loadedFrame.particleData.size());
 
                 VkResult uploadResult = uploadParticleDataToGpu(
                     vkSetup,
                     activeUploadSlot,
                     activeStagingBuffer,
                     *destinationBuffer,
-                    pendingFrame.particleData.data(),
+                    pendingFrame.loadedFrame.particleData.data(),
                     particleDataSize,
                     false
                 );
@@ -2833,8 +3019,8 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 {
                     // Update metadata only after the upload was submitted.
                     frameManager.setAvailableBufferFrame(
-                        pendingFrameIndex,
-                        pendingFrame.header.timestampUnix
+                        pendingFrame.metadata.frameIndex,
+                        pendingFrame.metadata.simulationTime
                     );
 
                     std::cout << "Uploaded frame "
@@ -2849,7 +3035,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                     nextUploadSlot = (activeUploadSlot + 1) % VulkanSetup::UPLOAD_SLOT_COUNT;
 
                     // The pending frame is no longer needed.
-                    pendingFrame = LoadedFrame{};
+                    pendingFrame = QueuedFrame{};
                     hasPendingFrame = false;
                 }
                 else if (uploadResult != VK_NOT_READY)
@@ -2996,6 +3182,36 @@ int runVisualizer()
 
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(vkSetup.getPhysicalDevice(), &properties);
+        // Check GPU timestamp resolution.
+        std::cout << "Timestamp period: "
+            << properties.limits.timestampPeriod
+            << " ns per tick\n";
+
+        // Check timestamp support for the graphics queue family.
+        uint32_t queueFamilyCount = 0;
+
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            vkSetup.getPhysicalDevice(),
+            &queueFamilyCount,
+            nullptr
+        );
+
+        std::vector<VkQueueFamilyProperties> queueFamilies(queueFamilyCount);
+
+        vkGetPhysicalDeviceQueueFamilyProperties(
+            vkSetup.getPhysicalDevice(),
+            &queueFamilyCount,
+            queueFamilies.data()
+        );
+
+        uint32_t graphicsFamily = vkSetup.getGraphicsFamily();
+
+        if (graphicsFamily < queueFamilyCount)
+        {
+            std::cout << "Graphics queue timestamp valid bits: "
+                << queueFamilies[graphicsFamily].timestampValidBits
+                << '\n';
+        }
         
         std::cout << " \033[34m \n ";
         std::cout

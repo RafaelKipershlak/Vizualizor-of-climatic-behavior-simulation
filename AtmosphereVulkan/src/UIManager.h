@@ -27,6 +27,7 @@ struct UIState
     int         totalFrames   = 50;
     float       alpha         = 0.0f;
     float       playbackSpeed = 1.0f;
+    float       secondsPerFrame = 10.0f;
     double      simulationTime = 0.0; // represents the timestamp currently being displayed.
 };
 
