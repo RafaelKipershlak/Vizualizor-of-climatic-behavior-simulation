@@ -87,6 +87,67 @@ struct EarthVertex
 };
 
 // =========================================================================
+// Particle Vertex Input (48-byte Particle)
+// =========================================================================
+struct ParticleVertexInput
+{
+    /**
+     * @brief Creates the vertex buffer binding description for particles.
+     *
+     * @return VkVertexInputBindingDescription Configured particle binding.
+     */
+    static VkVertexInputBindingDescription getBindingDescription()
+    {
+        VkVertexInputBindingDescription binding{};
+
+        binding.binding = 0;
+        binding.stride = sizeof(Particle);
+        binding.inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+
+        return binding;
+    }
+
+    /**
+     * @brief Creates the vertex attribute descriptions for particle rendering.
+     *
+     * @return std::array<VkVertexInputAttributeDescription, 4>
+     *         Descriptions for position, temperature, velocity,
+     *         and packed attributes.
+     */
+    static std::array<VkVertexInputAttributeDescription, 4>
+        getAttributeDescriptions()
+    {
+        std::array<VkVertexInputAttributeDescription, 4> attrs{};
+
+        // Location 0: Position
+        attrs[0].binding = 0;
+        attrs[0].location = 0;
+        attrs[0].format = VK_FORMAT_R32G32B32_SFLOAT;
+        attrs[0].offset = offsetof(Particle, position);
+
+        // Location 1: Temperature
+        attrs[1].binding = 0;
+        attrs[1].location = 1;
+        attrs[1].format = VK_FORMAT_R32_SFLOAT;
+        attrs[1].offset = offsetof(Particle, temperature);
+
+        // Location 2: Velocity
+        attrs[2].binding = 0;
+        attrs[2].location = 2;
+        attrs[2].format = VK_FORMAT_R32G32B32_SFLOAT;
+        attrs[2].offset = offsetof(Particle, velocity);
+
+        // Location 3: Packed attributes
+        attrs[3].binding = 0;
+        attrs[3].location = 3;
+        attrs[3].format = VK_FORMAT_R32_UINT;
+        attrs[3].offset = offsetof(Particle, packedAttributes);
+
+        return attrs;
+    }
+};
+
+// =========================================================================
 // 3. CoarseWater (Strictly 48-byte std430 layout for coarse-water data .bin mmap & GPU SSBOs)
 // =========================================================================
 struct alignas(16) CoarseWater

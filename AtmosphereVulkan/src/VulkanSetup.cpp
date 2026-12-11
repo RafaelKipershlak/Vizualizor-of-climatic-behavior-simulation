@@ -354,7 +354,14 @@ bool VulkanSetup::StartRecording(uint32_t bufferIndex) {
 	}
 
 	// Reset buffer before re-recording
-	vkResetCommandBuffer(commandBuffers[bufferIndex], 0);
+	VkResult result = vkResetCommandBuffer(commandBuffers[bufferIndex], 0);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to reset command buffer "
+			<< bufferIndex << "!\n";
+		return false;
+	}
 
 	VkCommandBufferBeginInfo beginInfo{};
 	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -362,7 +369,7 @@ bool VulkanSetup::StartRecording(uint32_t bufferIndex) {
 	// VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT means the buffer will be re-recorded after execution
 	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-	VkResult result = vkBeginCommandBuffer(commandBuffers[bufferIndex], &beginInfo);
+	result = vkBeginCommandBuffer(commandBuffers[bufferIndex], &beginInfo);
 
 	if (result != VK_SUCCESS)
 	{
@@ -370,7 +377,7 @@ bool VulkanSetup::StartRecording(uint32_t bufferIndex) {
 		return false;
 	}
 
-	std::cout << "Command buffer " << bufferIndex << " recording started!\n";
+	//std::cout << "Command buffer " << bufferIndex << " recording started!\n";
 	return true;
 }
 
@@ -389,7 +396,7 @@ bool VulkanSetup::StopRecording(uint32_t bufferIndex) {
 		return false;
 	}
 
-	std::cout << "Command buffer " << bufferIndex << " recording finished!\n";
+	//std::cout << "Command buffer " << bufferIndex << " recording finished!\n";
 	return true;
 }
 
@@ -456,16 +463,16 @@ void VulkanSetup::submitCommandBuffer(
 	VkFence fence)
 {
 	if (bufferIndex >= commandBuffers.size()) {
-		std::cout << "Invalid command buffer index: " << bufferIndex << "\n";
-		return;
+		throw std::runtime_error("Invalid command buffer index!");
 	}
 
-	VkPipelineStageFlags waitStages[] = { VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT };
+	VkPipelineStageFlags waitStages[] = {
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+	};
 
 	VkSubmitInfo submitInfo{};
 	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 
-	// Wait semaphore (only if provided)
 	if (waitSemaphore != VK_NULL_HANDLE)
 	{
 		submitInfo.waitSemaphoreCount = 1;
@@ -473,15 +480,22 @@ void VulkanSetup::submitCommandBuffer(
 		submitInfo.pWaitDstStageMask = waitStages;
 	}
 
-	// Command buffer
 	submitInfo.commandBufferCount = 1;
 	submitInfo.pCommandBuffers = &commandBuffers[bufferIndex];
 
-	// Signal semaphore (only if provided)
 	if (signalSemaphore != VK_NULL_HANDLE)
 	{
 		submitInfo.signalSemaphoreCount = 1;
 		submitInfo.pSignalSemaphores = &signalSemaphore;
+	}
+
+	// Reset the fence only when the command buffer is ready to be submitted.
+	if (fence != VK_NULL_HANDLE)
+	{
+		VkResult result = vkResetFences(device, 1, &fence);
+
+		if (result != VK_SUCCESS)
+			throw std::runtime_error("Failed to reset frame fence!");
 	}
 
 	VkResult result = vkQueueSubmit(
@@ -490,6 +504,9 @@ void VulkanSetup::submitCommandBuffer(
 		&submitInfo,
 		fence
 	);
+
+	if (result != VK_SUCCESS)
+		throw std::runtime_error("Failed to submit command buffer!");
 }
 
 void VulkanSetup::submitComputeCommandBuffer(
@@ -542,6 +559,317 @@ void VulkanSetup::submitComputeCommandBuffer(
 	}
 }
 
+/**
+ * @brief Allocates a primary upload command buffer for a specified slot.
+ *
+ * @param slotIndex Index of the upload slot.
+ * @return true if allocation succeeds; otherwise, false.
+ */
+bool VulkanSetup::createUploadCommandBuffer(uint32_t slotIndex)
+{
+	if (device == VK_NULL_HANDLE || commandPool == VK_NULL_HANDLE)
+	{
+		std::cout << "Cannot allocate upload command buffer: invalid device or command pool!\n";
+		return false;
+	}
+
+	if (slotIndex >= UPLOAD_SLOT_COUNT)
+	{
+		std::cout << "Invalid upload slot index!\n";
+		return false;
+	}
+
+	// Avoid allocating the same slot more than once.
+	if (uploadCommandBuffers[slotIndex] != VK_NULL_HANDLE)
+		return true;
+
+	VkCommandBufferAllocateInfo allocInfo{};
+	allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocInfo.commandPool = commandPool;
+	allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocInfo.commandBufferCount = 1;
+
+	VkResult result = vkAllocateCommandBuffers(
+		device,
+		&allocInfo,
+		&uploadCommandBuffers[slotIndex]
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		uploadCommandBuffers[slotIndex] = VK_NULL_HANDLE;
+		std::cout << "Failed to allocate upload command buffer!\n";
+		return false;
+	}
+
+	std::cout << "Upload command buffer for slot "
+		<< slotIndex << " allocated successfully!\n";
+
+	return true;
+}
+
+/**
+ * @brief Creates a signaled completion fence for a specified upload slot.
+ *
+ * @param slotIndex Index of the upload slot.
+ * @return true if creation succeeds; otherwise, false.
+ */
+bool VulkanSetup::createUploadFence(uint32_t slotIndex)
+{
+	if (device == VK_NULL_HANDLE)
+	{
+		std::cout << "Cannot create upload fence: device is null!\n";
+		return false;
+	}
+
+	if (slotIndex >= UPLOAD_SLOT_COUNT)
+	{
+		std::cout << "Invalid upload slot index!\n";
+		return false;
+	}
+
+	// Avoid creating the same fence more than once.
+	if (uploadFences[slotIndex] != VK_NULL_HANDLE)
+		return true;
+
+	VkFenceCreateInfo fenceInfo{};
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+	VkResult result = vkCreateFence(
+		device,
+		&fenceInfo,
+		nullptr,
+		&uploadFences[slotIndex]
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		uploadFences[slotIndex] = VK_NULL_HANDLE;
+		std::cout << "Failed to create upload fence!\n";
+		return false;
+	}
+
+	std::cout << "Upload fence for slot "
+		<< slotIndex << " created successfully!\n";
+
+	return true;
+}
+
+/**
+ * @brief Begins recording commands into an upload slot.
+ *
+ * Waits for that slot's previous upload to finish before resetting and
+ * reusing its command buffer.
+ *
+ * @param slotIndex Index of the upload slot.
+ * @return true if recording begins successfully; otherwise, false.
+ */
+bool VulkanSetup::StartUploadRecording(uint32_t slotIndex)
+{
+	if (device == VK_NULL_HANDLE ||
+		slotIndex >= UPLOAD_SLOT_COUNT ||
+		uploadCommandBuffers[slotIndex] == VK_NULL_HANDLE ||
+		uploadFences[slotIndex] == VK_NULL_HANDLE)
+	{
+		std::cout << "Invalid upload slot or Vulkan handles!\n";
+		return false;
+	}
+
+	// Wait only for this slot's previous upload.
+	VkResult result = vkWaitForFences(
+		device,
+		1,
+		&uploadFences[slotIndex],
+		VK_TRUE,
+		UINT64_MAX
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to wait for upload fence!\n";
+		return false;
+	}
+
+	// Reset this slot's command buffer for reuse.
+	result = vkResetCommandBuffer(uploadCommandBuffers[slotIndex], 0);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to reset upload command buffer!\n";
+		return false;
+	}
+
+	VkCommandBufferBeginInfo beginInfo{};
+	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+	result = vkBeginCommandBuffer(
+		uploadCommandBuffers[slotIndex],
+		&beginInfo
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to begin upload command buffer recording!\n";
+		return false;
+	}
+
+	return true;
+}
+
+/**
+ * @brief Ends recording of an upload slot's command buffer.
+ *
+ * @param slotIndex Index of the upload slot.
+ * @return true if recording ends successfully; otherwise, false.
+ */
+bool VulkanSetup::StopUploadRecording(uint32_t slotIndex)
+{
+	if (slotIndex >= UPLOAD_SLOT_COUNT ||
+		uploadCommandBuffers[slotIndex] == VK_NULL_HANDLE)
+	{
+		std::cout << "Invalid upload command buffer!\n";
+		return false;
+	}
+
+	VkResult result = vkEndCommandBuffer(
+		uploadCommandBuffers[slotIndex]
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to finish upload command buffer recording!\n";
+		return false;
+	}
+
+	return true;
+}
+
+/**
+ * @brief Submits an upload slot's command buffer to the graphics queue.
+ *
+ * Resets the slot's fence before submission. The fence is signaled when
+ * the GPU finishes executing this upload command buffer.
+ *
+ * @param slotIndex Index of the upload slot to submit.
+ * @return true if submission succeeds; otherwise, false.
+ */
+bool VulkanSetup::submitUploadCommandBuffer(uint32_t slotIndex)
+{
+	if (device == VK_NULL_HANDLE ||
+		graphicsQueue == VK_NULL_HANDLE ||
+		slotIndex >= UPLOAD_SLOT_COUNT ||
+		uploadCommandBuffers[slotIndex] == VK_NULL_HANDLE ||
+		uploadFences[slotIndex] == VK_NULL_HANDLE)
+	{
+		std::cout << "Invalid upload slot or Vulkan handles!\n";
+		return false;
+	}
+
+	// Reset only this slot's fence before submitting its command buffer.
+	VkResult result = vkResetFences(
+		device,
+		1,
+		&uploadFences[slotIndex]
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to reset upload fence!\n";
+		return false;
+	}
+
+	VkSubmitInfo submitInfo{};
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &uploadCommandBuffers[slotIndex];
+
+	result = vkQueueSubmit(
+		graphicsQueue,
+		1,
+		&submitInfo,
+		uploadFences[slotIndex]
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to submit upload command buffer!\n";
+		return false;
+	}
+
+	std::cout << "Upload command buffer for slot "
+		<< slotIndex << " submitted successfully!\n";
+
+	return true;
+}
+
+/**
+ * @brief Checks whether an upload slot has completed its previous submission.
+ *
+ * @param slotIndex Index of the upload slot to check.
+ * @return VK_SUCCESS if the slot is ready, VK_NOT_READY if its upload
+ *         is still running, or an error code if the query fails.
+ */
+VkResult VulkanSetup::getUploadFenceStatus(uint32_t slotIndex) const
+{
+	if (device == VK_NULL_HANDLE ||
+		slotIndex >= UPLOAD_SLOT_COUNT ||
+		uploadFences[slotIndex] == VK_NULL_HANDLE)
+	{
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	return vkGetFenceStatus(device, uploadFences[slotIndex]);
+}
+
+/**
+ * @brief Attempts to start recording an upload command buffer without waiting.
+ *
+ * @param slotIndex Index of the upload slot to use.
+ *
+ * @return VK_SUCCESS if recording started successfully,
+ *         VK_NOT_READY if the previous upload is still running,
+ *         or another Vulkan error code if an operation failed.
+ */
+VkResult VulkanSetup::TryStartUploadRecording(uint32_t slotIndex)
+{
+	if (device == VK_NULL_HANDLE ||
+		slotIndex >= UPLOAD_SLOT_COUNT ||
+		uploadCommandBuffers[slotIndex] == VK_NULL_HANDLE ||
+		uploadFences[slotIndex] == VK_NULL_HANDLE)
+	{
+		return VK_ERROR_INITIALIZATION_FAILED;
+	}
+
+	// Check whether the previous upload has completed.
+	VkResult result = vkGetFenceStatus(
+		device,
+		uploadFences[slotIndex]
+	);
+
+	if (result != VK_SUCCESS)
+		return result;
+
+	// Reset the command buffer only after its previous submission completed.
+	result = vkResetCommandBuffer(
+		uploadCommandBuffers[slotIndex],
+		0
+	);
+
+	if (result != VK_SUCCESS)
+		return result;
+
+	VkCommandBufferBeginInfo beginInfo{};
+	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+	return vkBeginCommandBuffer(
+		uploadCommandBuffers[slotIndex],
+		&beginInfo
+	);
+}
+
 VulkanSetup::~VulkanSetup() {
 	std::cout << "\n";
 
@@ -557,6 +885,14 @@ VulkanSetup::~VulkanSetup() {
 		if (computeCommandPool != VK_NULL_HANDLE)
 		{
 			vkDestroyCommandPool(device, computeCommandPool, nullptr);
+		}
+		// Destroy all upload fences.
+		for (VkFence fence : uploadFences)
+		{
+			if (fence != VK_NULL_HANDLE)
+			{
+				vkDestroyFence(device, fence, nullptr);
+			}
 		}
         vkDestroyDevice(device, nullptr);
     }

@@ -11,11 +11,10 @@
 #include <string>
 #include <vector>
 #include "../../src/ParticleFormat.h"
-
-//#include <nlohmann/json.hpp>
+#include <nlohmann/json.hpp>
 
 namespace fs = std::filesystem;
-//using json = nlohmann::json;
+using json = nlohmann::json;
 
 constexpr float PI = 3.14159265358979323846f;
 
@@ -207,7 +206,8 @@ static bool writeBinaryFrame(const fs::path& filepath, double timestamp, const s
     }
 
     FrameHeader header{};
-    header.timestampUnix = static_cast<uint64_t>(std::max(0.0, timestamp));
+    header.version = 2;
+    header.simulationTime = timestamp;
     header.particleCount = static_cast<uint32_t>(particles.size());
     header.gridCellCount = 0;
     header.minTemp = minT;
@@ -221,9 +221,39 @@ static bool writeBinaryFrame(const fs::path& filepath, double timestamp, const s
 // =========================================================================
 // Mode 1: Direct Synthetic .bin Generator (Fast for 1M / 5M / 10M datasets)
 // =========================================================================
-static int runGenerateBin(const fs::path& outDir, uint32_t numParticles, uint32_t numFrames) {
+
+/**
+ * @brief Generates synthetic atmospheric binary frames and recording metadata.
+ *
+ * Creates a synthetic particle simulation, evaluates the atmospheric
+ * climate model for each frame, converts positions and velocities into
+ * Vulkan coordinates, and writes binary frames compatible with the
+ * application's Particle and FrameHeader structures.
+ *
+ * Also creates metadata.json containing particle information, frame
+ * filenames, frame indices, timestamps, and simulation dimensions.
+ *
+ * @param outDir Directory where binary frames and metadata are written.
+ * @param numParticles Number of particles in each frame.
+ * @param numFrames Number of frames to generate.
+ * @return 0 if generation succeeds; 1 if an error occurs.
+ */
+static int runGenerateBin(
+    const fs::path& outDir,
+    uint32_t numParticles,
+    uint32_t numFrames)
+{
+    // The application needs at least three frames for its initial A/B/C buffers.
+    if (numParticles == 0 || numFrames < 3) {
+        std::cerr << "Error: At least one particle and three frames are required.\n";
+        return 1;
+    }
+
     fs::create_directories(outDir);
-    const float R = 30.0f, H = 40.0f, dt = 1.0f;
+
+    constexpr float R = 30.0f;
+    constexpr float H = 40.0f;
+    constexpr float dt = 1.0f;
 
     std::vector<SyntheticParticle> state;
     initSyntheticParticles(state, numParticles, R, H);
@@ -231,29 +261,125 @@ static int runGenerateBin(const fs::path& outDir, uint32_t numParticles, uint32_
     std::vector<ClimateSample> samples(numParticles);
     std::vector<Particle> gpuParticles(numParticles);
 
+    // Store metadata for every generated frame.
+    json frameMetadata = json::array();
+
     for (uint32_t f = 0; f < numFrames; ++f) {
-        float time = f * dt;
+        const float time = static_cast<float>(f) * dt;
+
+        // Evaluate the atmospheric model for every particle.
         for (uint32_t i = 0; i < numParticles; ++i) {
-            samples[i] = evaluateClimateField(state[i], R, H, time);
-            gpuParticles[i].position[0] = samples[i].pos.x;
-            gpuParticles[i].position[1] = samples[i].pos.y;
-            gpuParticles[i].position[2] = samples[i].pos.z;
-            gpuParticles[i].temperature = samples[i].T;
-            gpuParticles[i].velocity[0] = samples[i].vel.x;
-            gpuParticles[i].velocity[1] = samples[i].vel.y;
-            gpuParticles[i].velocity[2] = samples[i].vel.z;
-            gpuParticles[i].packedAttributes = samples[i].packed;
+            samples[i] = evaluateClimateField(
+                state[i], R, H, time);
+
+            const ClimateSample& sample = samples[i];
+            Particle& particle = gpuParticles[i];
+
+            // Convert simulation coordinates (x, y, z)
+            // into Vulkan coordinates (x, -z, y).
+            particle.position[0] = sample.pos.x;
+            particle.position[1] = -sample.pos.z;
+            particle.position[2] = sample.pos.y;
+
+            particle.velocity[0] = sample.vel.x;
+            particle.velocity[1] = -sample.vel.z;
+            particle.velocity[2] = sample.vel.y;
+
+            particle.temperature = sample.T;
+
+            // Internal energy is not currently calculated by this model.
+            particle.internalEnergy = 0.0f;
+
+            particle.typeIndex =
+                static_cast<uint32_t>(state[i].type);
+
+            particle.packedAttributes = sample.packed;
         }
 
-        fs::path outFile = outDir / formatFrameName("bin", f);
-        if (!writeBinaryFrame(outFile, static_cast<double>(time), gpuParticles)) return 1;
-        std::cout << "[generate-bin] Wrote " << outFile.filename().string()
+        // Generate the binary frame filename.
+        const std::string filename = formatFrameName("bin", f);
+        const fs::path outFile = outDir / filename;
+
+        // Write the binary frame.
+        if (!writeBinaryFrame(
+            outFile,
+            static_cast<double>(time),
+            gpuParticles)) {
+            return 1;
+        }
+
+        // Record metadata for this frame.
+        frameMetadata.push_back({
+            {"file", filename},
+            {"frameIndex", f},
+            {"simulationTime", static_cast<double>(time)},
+            {"rotationAngle", 0.006283185 * static_cast<double>(time)}
+            });
+
+        std::cout
+            << "[generate-bin] Wrote "
+            << filename
             << " (" << fs::file_size(outFile) << " bytes)\n";
 
+        // Advance particles for the next simulation frame.
         advectParticles(state, samples, R, H, dt);
     }
+
+    // Create recording metadata.
+    json metadata;
+
+    metadata["version"] = 2;
+    metadata["particleCount"] = numParticles;
+    metadata["radius"] = R;
+    metadata["height"] = H;
+    metadata["coordinateSystem"] = "Vulkan (x, -z, y)";
+
+    metadata["particleTypes"] = json::array({
+        {
+            {"index", 0},
+            {"name", "Argon"},
+            {"symbol", "Ar"}
+        },
+        {
+            {"index", 1},
+            {"name", "Neon"},
+            {"symbol", "Ne"}
+        }
+        });
+
+    metadata["frameCount"] = numFrames;
+    metadata["frames"] = frameMetadata;
+
+    // Write metadata.json.
+    const fs::path metadataPath = outDir / "metadata.json";
+
+    std::ofstream metadataFile(metadataPath);
+
+    if (!metadataFile) {
+        std::cerr
+            << "Error: Cannot write metadata file: "
+            << metadataPath << "\n";
+        return 1;
+    }
+
+    metadataFile << metadata.dump(4) << '\n';
+
+    if (!metadataFile) {
+        std::cerr
+            << "Error: Failed while writing metadata file: "
+            << metadataPath << "\n";
+        return 1;
+    }
+
+    std::cout
+        << "\nSynthetic binary generation successful.\n"
+        << "Particles per frame: " << numParticles << "\n"
+        << "Frames generated: " << numFrames << "\n"
+        << "Metadata: " << metadataPath.string() << "\n";
+
     return 0;
 }
+
 
 // =========================================================================
 // Mode 2: Synthetic JSON Generator (Matches Advisor io.cpp Schema)
@@ -315,10 +441,223 @@ static int runGenerateJson(const fs::path& outDir, uint32_t numParticles, uint32
 // Mode 3: JSON-to-.bin Preprocessor (Works on Advisor & Synthetic JSONs)
 // Derives velocity via finite differences between consecutive frames
 // =========================================================================
+struct TypeDefinition {
+    std::string name;
+    std::string symbol;
+};
+
 struct RawJsonFrame {
+    uint32_t frameIndex = 0;
     double time = 0.0;
+    double rotationAngle = 0.0;
+    double radius = 0.0;
+    double height = 0.0;
+
+    std::vector<TypeDefinition> types;
     std::vector<Particle> particles;
 };
+
+/**
+ * @brief Loads and validates one JSON frame from disk.
+ *
+ * Reads frame metadata, particle type definitions, and particle data.
+ * Converts each JSON particle into the binary Particle structure.
+ *
+ * @param filepath Path to the JSON frame file.
+ * @param outFrame Receives the loaded frame data.
+ * @param error Receives an error description if loading fails.
+ * @return true if the frame was loaded successfully; false otherwise.
+ */
+static bool loadJsonFrame(
+    const fs::path& filepath,
+    RawJsonFrame& outFrame,
+    std::string& error)
+{
+    try {
+        std::ifstream ifs(filepath);
+
+        if (!ifs) {
+            error = "Cannot open JSON file: " + filepath.string();
+            return false;
+        }
+
+        json data;
+        ifs >> data;
+
+        // Validate required top-level fields.
+        const std::vector<std::string> requiredFields = {
+            "frame", "time", "rotation_angle",
+            "R", "H", "N", "types", "particles"
+        };
+
+        for (const auto& field : requiredFields) {
+            if (!data.contains(field)) {
+                error = "Missing JSON field '" + field +
+                    "' in " + filepath.string();
+                return false;
+            }
+        }
+
+        // Read frame metadata.
+        RawJsonFrame frame{};
+
+        frame.frameIndex = data.at("frame").get<uint32_t>();
+        frame.time = data.at("time").get<double>();
+        frame.rotationAngle = data.at("rotation_angle").get<double>();
+        frame.radius = data.at("R").get<double>();
+        frame.height = data.at("H").get<double>();
+
+        if (!std::isfinite(frame.time) ||
+            !std::isfinite(frame.rotationAngle) ||
+            !std::isfinite(frame.radius) ||
+            !std::isfinite(frame.height)) {
+            error = "Invalid non-finite frame metadata in " +
+                filepath.string();
+            return false;
+        }
+
+        // Read particle type definitions.
+        const auto& typesJson = data.at("types");
+
+        if (!typesJson.is_array() || typesJson.empty()) {
+            error = "Invalid or empty types array in " +
+                filepath.string();
+            return false;
+        }
+
+        for (const auto& typeJson : typesJson) {
+            if (!typeJson.contains("name") ||
+                !typeJson.contains("symbol")) {
+                error = "A particle type is missing name or symbol in " +
+                    filepath.string();
+                return false;
+            }
+
+            frame.types.push_back({
+                typeJson.at("name").get<std::string>(),
+                typeJson.at("symbol").get<std::string>()
+                });
+        }
+
+        // Validate particle array and declared count.
+        const auto& particlesJson = data.at("particles");
+
+        if (!particlesJson.is_array()) {
+            error = "Particles field is not an array in " +
+                filepath.string();
+            return false;
+        }
+
+        const uint32_t declaredCount = data.at("N").get<uint32_t>();
+
+        if (particlesJson.size() != declaredCount) {
+            error = "Particle count mismatch in " +
+                filepath.string();
+            return false;
+        }
+
+        if (declaredCount == 0) {
+            error = "Frame contains no particles: " +
+                filepath.string();
+            return false;
+        }
+
+        frame.particles.reserve(declaredCount);
+
+        // Convert JSON particles into the binary Particle format.
+        for (const auto& particleJson : particlesJson) {
+            const std::vector<std::string> particleFields = {
+                "x", "y", "z", "type", "T", "q"
+            };
+
+            for (const auto& field : particleFields) {
+                if (!particleJson.contains(field)) {
+                    error = "Particle is missing field '" + field +
+                        "' in " + filepath.string();
+                    return false;
+                }
+            }
+
+            const double x = particleJson.at("x").get<double>();
+            const double y = particleJson.at("y").get<double>();
+            const double z = particleJson.at("z").get<double>();
+            const double temperature = particleJson.at("T").get<double>();
+            const double internalEnergy = particleJson.at("q").get<double>();
+
+            if (!std::isfinite(x) || !std::isfinite(y) ||
+                !std::isfinite(z) || !std::isfinite(temperature) ||
+                !std::isfinite(internalEnergy)) {
+                error = "Particle contains a non-finite value in " +
+                    filepath.string();
+                return false;
+            }
+
+            const auto& typeJson = particleJson.at("type");
+
+            if (!typeJson.is_number_integer()) {
+                error = "Particle type index is not an integer in " +
+                    filepath.string();
+                return false;
+            }
+
+            const int64_t typeIndex = typeJson.get<int64_t>();
+
+            if (typeIndex < 0 ||
+                static_cast<uint64_t>(typeIndex) >= frame.types.size()) {
+                error = "Particle type index is out of range in " +
+                    filepath.string();
+                return false;
+            }
+
+            // Ensure double values can safely fit into float fields.
+            const double maxFloat =
+                static_cast<double>(std::numeric_limits<float>::max());
+
+            if (std::abs(x) > maxFloat ||
+                std::abs(y) > maxFloat ||
+                std::abs(z) > maxFloat ||
+                std::abs(temperature) > maxFloat ||
+                std::abs(internalEnergy) > maxFloat) {
+                error = "Particle value exceeds float range in " +
+                    filepath.string();
+                return false;
+            }
+
+            Particle p{};
+
+            //p.position[0] = static_cast<float>(x);
+            //p.position[1] = static_cast<float>(y);
+            //p.position[2] = static_cast<float>(z);
+
+            // Convert simulation coordinates to Vulkan coordinates.
+            p.position[0] = static_cast<float>(x);
+            p.position[1] = static_cast<float>(-z);
+            p.position[2] = static_cast<float>(y);
+
+            p.temperature = static_cast<float>(temperature);
+            p.internalEnergy = static_cast<float>(internalEnergy);
+
+            p.velocity[0] = 0.0f;
+            p.velocity[1] = 0.0f;
+            p.velocity[2] = 0.0f;
+
+            p.typeIndex = static_cast<uint32_t>(typeIndex);
+            p.packedAttributes = 0;
+
+            frame.particles.push_back(p);
+        }
+
+        outFrame = std::move(frame);
+        return true;
+    }
+    catch (const std::exception& e) {
+        error = "Failed to load " + filepath.string() +
+            ": " + e.what();
+        return false;
+    }
+}
+
+
 
 /*
 static bool loadJsonFrame(const fs::path& filepath, RawJsonFrame& out) {
@@ -510,6 +849,7 @@ static int runConvertDatToBin(const fs::path& inDir, const fs::path& outDir,
         while (std::getline(ifs, line)) {
             if (!line.empty()) totalRows++;
         }
+
     }
 
     uint32_t totalOutputFrames = (totalRows + stride - 1) / stride;
@@ -574,9 +914,9 @@ static int runConvertDatToBin(const fs::path& inDir, const fs::path& outDir,
             }
 
             FrameHeader header{};
-            header.magicNumber   = 0x434C494D; // "CLIM"
-            header.version       = 1;
-            header.timestampUnix = static_cast<uint64_t>(frameTimes[localF]);
+            header.magicNumber = 0x434C494D;
+            header.version = 2;
+            header.simulationTime = frameTimes[localF];
             header.particleCount = numParticles;
             header.gridCellCount = 0;
             header.minTemp       = minTemps[localF];
@@ -618,6 +958,12 @@ static bool loadBinaryFrame(const fs::path& binFile, FrameHeader& header, std::v
         return false;
     }
 
+    if (header.version != 2) {
+        std::cerr << "Error: Unsupported binary frame version: "
+            << header.version << ". Expected version 2.\n";
+        return false;
+    }
+
     const size_t expectedSize = sizeof(FrameHeader) + static_cast<size_t>(header.particleCount) * sizeof(Particle);
     if (fileSize != expectedSize) {
         std::cerr << "Error: Size mismatch! File is " << fileSize
@@ -655,7 +1001,7 @@ static bool exportSingleBinToJson(const fs::path& binFile, const fs::path& jsonF
     ofs << "{\n";
     ofs << "  \"source_file\": \"" << binFile.filename().string() << "\",\n";
     ofs << "  \"version\": " << header.version << ",\n";
-    ofs << "  \"timestamp\": " << header.timestampUnix << ",\n";
+    ofs << "  \"timestamp\": " << header.simulationTime << ",\n";
     ofs << "  \"total_particles\": " << header.particleCount << ",\n";
     ofs << "  \"exported_particles\": " << count << ",\n";
     ofs << "  \"min_temp\": " << header.minTemp << ",\n";
@@ -724,6 +1070,329 @@ static int runBinToJson(const fs::path& inPath, const fs::path& outPath, uint32_
     return 1;
 }
 
+/**
+ * @brief Calculates particle velocities in a target frame using finite differences.
+ *
+ * Uses the positions from two reference frames to calculate velocity.
+ * The reference frames can represent a forward, central, or backward
+ * finite difference, depending on which frames are supplied.
+ *
+ * @param targetFrame Frame whose particle velocities will be updated.
+ * @param frameA Earlier reference frame.
+ * @param frameB Later reference frame.
+ * @param error Receives an error description if calculation fails.
+ * @return true if all velocities were calculated successfully; false otherwise.
+ */
+static bool calculateFrameVelocities(
+    RawJsonFrame& targetFrame,
+    const RawJsonFrame& frameA,
+    const RawJsonFrame& frameB,
+    std::string& error)
+{
+    if (frameA.particles.size() != targetFrame.particles.size() ||
+        frameB.particles.size() != targetFrame.particles.size()) {
+        error = "Particle count mismatch during velocity calculation.";
+        return false;
+    }
+
+    const double deltaTime = frameB.time - frameA.time;
+
+    if (!std::isfinite(deltaTime) || deltaTime <= 0.0) {
+        error = "Invalid time interval during velocity calculation.";
+        return false;
+    }
+
+    const double maxFloat =
+        static_cast<double>(std::numeric_limits<float>::max());
+
+    for (size_t i = 0; i < targetFrame.particles.size(); ++i) {
+        const Particle& a = frameA.particles[i];
+        const Particle& b = frameB.particles[i];
+
+        Particle& target = targetFrame.particles[i];
+
+        for (int axis = 0; axis < 3; ++axis) {
+            const double positionDifference =
+                static_cast<double>(b.position[axis]) -
+                static_cast<double>(a.position[axis]);
+
+            const double velocity = positionDifference / deltaTime;
+
+            if (!std::isfinite(velocity) ||
+                std::abs(velocity) > maxFloat) {
+                error = "Invalid velocity calculated for particle " +
+                    std::to_string(i) + ".";
+                return false;
+            }
+
+            target.velocity[axis] = static_cast<float>(velocity);
+        }
+    }
+
+    return true;
+}
+/**
+ * @brief Converts JSON simulation frames into binary frames using a sliding window.
+ *
+ * Loads at most three frames at a time, validates their metadata, calculates
+ * particle velocities using forward, central, and backward finite differences,
+ * and writes the resulting binary frames.
+ *
+ * @param inputDir Directory containing frame_*.json files.
+ * @param outputDir Directory where binary frames and metadata will be written.
+ * @return 0 if conversion succeeds; 1 if an error occurs.
+ */
+static int runConvertJsonToBin(
+    const fs::path& inputDir,
+    const fs::path& outputDir)
+{
+    // Validate input directory.
+    if (!fs::exists(inputDir) || !fs::is_directory(inputDir)) {
+        std::cerr << "Error: Invalid input directory: "
+            << inputDir << "\n";
+        return 1;
+    }
+
+    // Discover JSON frames.
+    std::vector<fs::path> jsonFiles;
+
+    for (const auto& entry : fs::directory_iterator(inputDir)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+
+        const std::string filename =
+            entry.path().filename().string();
+
+        if (filename.starts_with("frame_") &&
+            entry.path().extension() == ".json") {
+            jsonFiles.push_back(entry.path());
+        }
+    }
+
+    std::sort(jsonFiles.begin(), jsonFiles.end());
+
+    if (jsonFiles.size() < 2) {
+        std::cerr << "Error: At least two JSON frames are required "
+            << "to calculate velocities.\n";
+        return 1;
+    }
+
+    fs::create_directories(outputDir);
+
+    // Load the first two frames.
+    RawJsonFrame olderFrame;
+    RawJsonFrame currentFrame;
+    std::string error;
+
+    if (!loadJsonFrame(jsonFiles[0], olderFrame, error) ||
+        !loadJsonFrame(jsonFiles[1], currentFrame, error)) {
+        std::cerr << "Error: " << error << "\n";
+        return 1;
+    }
+
+    // Preserve recording metadata without retaining another full frame.
+    const size_t expectedParticleCount = olderFrame.particles.size();
+    const std::vector<TypeDefinition> expectedTypes = olderFrame.types;
+    const double expectedRadius = olderFrame.radius;
+    const double expectedHeight = olderFrame.height;
+
+    const uint32_t firstFrameIndex = olderFrame.frameIndex;
+    const double firstTime = olderFrame.time;
+
+    // Keep small per-frame metadata without retaining particle arrays.
+    json frameMetadata = json::array();
+
+    frameMetadata.push_back({
+        {"file", jsonFiles[0].stem().string() + ".bin"},
+        {"frameIndex", olderFrame.frameIndex},
+        {"simulationTime", olderFrame.time},
+        {"rotationAngle", olderFrame.rotationAngle}
+        });
+
+    frameMetadata.push_back({
+        {"file", jsonFiles[1].stem().string() + ".bin"},
+        {"frameIndex", currentFrame.frameIndex},
+        {"simulationTime", currentFrame.time},
+        {"rotationAngle", currentFrame.rotationAngle}
+        });
+
+    /**
+     * Validate a newly loaded frame against the recording metadata
+     * and the previously loaded frame.
+     */
+    auto validateFrame = [&](const RawJsonFrame& frame,
+        const RawJsonFrame& previousFrame,
+        const fs::path& filepath) -> bool
+        {
+            if (frame.particles.size() != expectedParticleCount) {
+                error = "Particle count changed in " + filepath.string();
+                return false;
+            }
+
+            if (frame.types.size() != expectedTypes.size()) {
+                error = "Particle type count changed in " + filepath.string();
+                return false;
+            }
+
+            for (size_t t = 0; t < expectedTypes.size(); ++t) {
+                if (frame.types[t].name != expectedTypes[t].name ||
+                    frame.types[t].symbol != expectedTypes[t].symbol) {
+                    error = "Particle type definitions changed in " +
+                        filepath.string();
+                    return false;
+                }
+            }
+
+            if (frame.radius != expectedRadius ||
+                frame.height != expectedHeight) {
+                error = "Simulation dimensions changed in " +
+                    filepath.string();
+                return false;
+            }
+
+            if (frame.frameIndex <= previousFrame.frameIndex) {
+                error = "Frame indices are not strictly increasing in " +
+                    filepath.string();
+                return false;
+            }
+
+            if (frame.time <= previousFrame.time) {
+                error = "Simulation times are not strictly increasing in " +
+                    filepath.string();
+                return false;
+            }
+
+            return true;
+        };
+
+    if (!validateFrame(currentFrame, olderFrame, jsonFiles[1])) {
+        std::cerr << "Error: " << error << "\n";
+        return 1;
+    }
+
+    // First frame: forward difference.
+    if (!calculateFrameVelocities(
+        olderFrame, olderFrame, currentFrame, error)) {
+        std::cerr << "Error: " << error << "\n";
+        return 1;
+    }
+
+    if (!writeBinaryFrame(
+        outputDir / (jsonFiles[0].stem().string() + ".bin"),
+        olderFrame.time,
+        olderFrame.particles)) {
+        return 1;
+    }
+
+    // Process the remaining frames.
+    for (size_t i = 2; i < jsonFiles.size(); ++i) {
+        RawJsonFrame nextFrame;
+
+        if (!loadJsonFrame(jsonFiles[i], nextFrame, error)) {
+            std::cerr << "Error: " << error << "\n";
+            return 1;
+        }
+
+        if (!validateFrame(nextFrame, currentFrame, jsonFiles[i])) {
+            std::cerr << "Error: " << error << "\n";
+            return 1;
+        }
+
+        frameMetadata.push_back({
+            {"file", jsonFiles[i].stem().string() + ".bin"},
+            {"frameIndex", nextFrame.frameIndex},
+            {"simulationTime", nextFrame.time},
+            {"rotationAngle", nextFrame.rotationAngle}
+        });
+
+        const bool isLastFrame = (i == jsonFiles.size() - 1);
+
+        // Calculate the current frame's velocity.
+        // For middle frames this is a central difference.
+        if (!calculateFrameVelocities(
+            currentFrame, olderFrame, nextFrame, error)) {
+            std::cerr << "Error: " << error << "\n";
+            return 1;
+        }
+
+        if (!writeBinaryFrame(
+            outputDir / (jsonFiles[i - 1].stem().string() + ".bin"),
+            currentFrame.time,
+            currentFrame.particles)) {
+            return 1;
+        }
+
+        if (isLastFrame) {
+            // Last frame: backward difference.
+            if (!calculateFrameVelocities(
+                nextFrame, currentFrame, nextFrame, error)) {
+                std::cerr << "Error: " << error << "\n";
+                return 1;
+            }
+
+            if (!writeBinaryFrame(
+                outputDir / (jsonFiles[i].stem().string() + ".bin"),
+                nextFrame.time,
+                nextFrame.particles)) {
+                return 1;
+            }
+        }
+
+        // Advance the sliding window.
+        olderFrame = std::move(currentFrame);
+        currentFrame = std::move(nextFrame);
+    }
+
+    // Create recording metadata.
+    json metadata;
+
+    metadata["version"] = 2;
+    metadata["particleCount"] = expectedParticleCount;
+    metadata["radius"] = expectedRadius;
+    metadata["height"] = expectedHeight;
+    metadata["coordinateSystem"] = "Vulkan (x, -z, y)";
+
+    metadata["particleTypes"] = json::array();
+
+    for (size_t i = 0; i < expectedTypes.size(); ++i) {
+        metadata["particleTypes"].push_back({
+            {"index", i},
+            {"name", expectedTypes[i].name},
+            {"symbol", expectedTypes[i].symbol}
+            });
+    }
+
+    metadata["frameCount"] = jsonFiles.size();
+    metadata["frames"] = frameMetadata;
+
+    // Write metadata.json.
+    const fs::path metadataPath = outputDir / "metadata.json";
+
+    std::ofstream metadataFile(metadataPath);
+
+    if (!metadataFile) {
+        std::cerr << "Error: Cannot write metadata file: "
+            << metadataPath << "\n";
+        return 1;
+    }
+
+    metadataFile << metadata.dump(4) << '\n';
+
+    if (!metadataFile) {
+        std::cerr << "Error: Failed while writing metadata file: "
+            << metadataPath << "\n";
+        return 1;
+    }
+
+    std::cout << "Conversion successful.\n"
+        << "Frames converted: " << jsonFiles.size() << "\n"
+        << "Particles per frame: " << expectedParticleCount << "\n"
+        << "First frame: " << firstFrameIndex << "\n";
+
+    return 0;
+}
+
 int main(int argc, char* argv[]) {
     auto printUsage = []() {
         std::cout << "Usage:\n"
@@ -756,8 +1425,7 @@ int main(int argc, char* argv[]) {
             );
         }
         if (mode == "convert" && argc == 4) {
-            //return runConvertJsonToBin(argv[2], argv[3]);
-            return 0;
+            return runConvertJsonToBin(argv[2], argv[3]);
         }
         if (mode == "convert-dat" && argc >= 4 && argc <= 6) {
             uint32_t maxFrames = (argc >= 5) ? static_cast<uint32_t>(std::stoul(argv[4])) : 0;

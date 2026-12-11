@@ -1,0 +1,106 @@
+
+#version 450
+
+struct Particle {
+    vec3 position;
+    float temperature;
+
+    vec3 velocity;
+    float internalEnergy;
+
+    uint typeIndex;
+    uint packedAttributes;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer InputA {
+    Particle particlesA[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer InputB {
+    Particle particlesB[];
+};
+
+layout(std430, set = 0, binding = 2) writeonly buffer Output {
+    Particle renderParticles[];
+};
+
+layout(push_constant) uniform ComputePushConstants {
+    float alpha;
+    uint particleCount;
+} pc;
+
+layout(local_size_x = 64) in;
+
+
+uint interpolatePackedAttributes(
+    uint attributesA,
+    uint attributesB,
+    float alpha)
+{
+    // Extract the four 8-bit attributes.
+    float humidityA = float(attributesA & 0xFFu);
+    float humidityB = float(attributesB & 0xFFu);
+
+    float cloudA = float((attributesA >> 8u) & 0xFFu);
+    float cloudB = float((attributesB >> 8u) & 0xFFu);
+
+    float latentA = float((attributesA >> 16u) & 0xFFu);
+    float latentB = float((attributesB >> 16u) & 0xFFu);
+
+    uint phaseA = (attributesA >> 24u) & 0xFFu;
+    uint phaseB = (attributesB >> 24u) & 0xFFu;
+
+    // Interpolate continuous attributes.
+    uint humidity = uint(round(mix(humidityA, humidityB, alpha)));
+    uint cloud = uint(round(mix(cloudA, cloudB, alpha)));
+    uint latent = uint(round(mix(latentA, latentB, alpha)));
+
+    // Phase flags are categorical, so choose the nearest frame.
+    uint phase = (alpha < 0.5) ? phaseA : phaseB;
+
+    return humidity
+        | (cloud << 8u)
+        | (latent << 16u)
+        | (phase << 24u);
+}
+
+
+/**
+ * @brief Interpolates one particle per invocation between two simulation frames.
+ */
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+
+    if (i >= pc.particleCount)
+        return;
+
+    Particle a = particlesA[i];
+    Particle b = particlesB[i];
+
+    Particle result;
+
+    float alpha = clamp(pc.alpha, 0.0, 1.0);
+
+    result.position = mix(a.position, b.position, alpha);
+    result.temperature = mix(a.temperature, b.temperature, alpha);
+    result.velocity = mix(a.velocity, b.velocity, alpha);
+
+    result.internalEnergy = mix(
+        a.internalEnergy,
+        b.internalEnergy,
+        alpha
+    );
+
+    result.typeIndex = (alpha < 0.5)
+        ? a.typeIndex
+        : b.typeIndex;
+
+    result.packedAttributes = interpolatePackedAttributes(
+        a.packedAttributes,
+        b.packedAttributes,
+        alpha
+    );
+
+    renderParticles[i] = result;
+}
