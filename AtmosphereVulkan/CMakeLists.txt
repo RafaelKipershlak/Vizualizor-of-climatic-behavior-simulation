@@ -114,6 +114,7 @@ target_link_libraries(ClimateVisualizer PRIVATE
     glfw
     glm::glm
     imgui
+    nlohmann_json::nlohmann_json
 )
 
 # 6. Windows Visual Studio specific settings (prevents min/max macro bugs)
