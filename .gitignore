@@ -39,6 +39,7 @@
 # External ImGui library
 **/imgui-1.91.6/
 **/nlohmann
+**/json.hpp
 
 # Generated climate simulation data
 **/jsonData/
