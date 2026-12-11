@@ -96,6 +96,7 @@ set(PROJECT_SOURCES
     src/CoarseWaterConverter.cpp
     src/UIManager.cpp
     src/UIManager.h
+    src/FrameManager.h
 )
 
 add_executable(ClimateVisualizer ${PROJECT_SOURCES})
