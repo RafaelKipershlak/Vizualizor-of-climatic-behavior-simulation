@@ -1109,13 +1109,16 @@ static VkResult uploadParticleDataToGpu(
             return result;
     }
 
+    // DELETE THESE 4 LINES — already called above!
     // Keep the rest of your existing function unchanged.
     // Attempt to start recording without waiting for the GPU.
+    /*
     result = vkSetup->TryStartUploadRecording(slotIndex);
 
     if (result != VK_SUCCESS)
         return result;
 
+    */
     if (!stagingBuffer.copyTo(particleData, particleDataSize))
         throw std::runtime_error(
             "Failed to copy particle data into staging buffer!"
@@ -2705,7 +2708,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     );
 
     const uint32_t totalFrames = static_cast<uint32_t>(recordingMetadata.frames.size());
-
+    uiState.totalFrames = static_cast<int>(totalFrames);
     // Shared queue between the loader thread and the main thread.
     FrameLoadingQueue frameLoadingQueue;
 
@@ -2734,12 +2737,136 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     bool waitingForLoadedFrame = false; // the next frame has been requested, but the loader hasn't supplied it yet.
 
+    auto seekToFrame = [&](uint32_t targetPos)
+    {
+        if (totalFrames < 3) return;
+        targetPos = std::min(targetPos, totalFrames - 1);
+
+        const uint32_t targetFrameIndex = recordingMetadata.frames[targetPos].frameIndex;
+
+        // Fast path 1: Restarting the current frame (already in VRAM)
+        if (targetFrameIndex == frameManager.getFirstFrame().frameIndex)
+        {
+            uiState.simulationTime = frameManager.getFirstFrame().timestamp;
+            return;
+        }
+
+        // Fast path 2: Stepping to the next frame (already in VRAM)
+        if (targetFrameIndex == frameManager.getSecondFrame().frameIndex)
+        {
+            if (targetPos == totalFrames - 1)
+            {
+                uiState.simulationTime = frameManager.getSecondFrame().timestamp;
+                uiState.isPlaying      = false;
+                return;
+            }
+
+            if (!hasPendingFrame && !waitingForLoadedFrame)
+            {
+                frameManager.advancePair();
+                uiState.simulationTime = frameManager.getFirstFrame().timestamp;
+
+                const uint32_t nextMetadataPosition = targetPos + 2;
+                if (nextMetadataPosition < totalFrames)
+                {
+                    pendingBufferIndex    = frameManager.getAvailableBufferIndex();
+                    pendingFrameIndex     = recordingMetadata.frames[nextMetadataPosition].frameIndex;
+                    waitingForLoadedFrame = true;
+                }
+                return;
+            }
+        }
+        
+        // 1. Stop the background loader before touching the queue or GPU buffers
+        {
+            std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
+            frameLoadingQueue.stopRequested = true;
+        }
+        frameLoadingQueue.condition.notify_all();
+        if (loaderThread.joinable())
+            loaderThread.join();
+
+        // 2. Ensure the GPU is not reading bufferA/B/C while we overwrite them
+        vkDeviceWaitIdle(device);
+
+        // 3. Pick a valid 3-frame window [windowStart, windowStart + 1, windowStart + 2]
+        const uint32_t windowStart = std::min(targetPos, totalFrames - 3);
+
+        FrameHeader h0 = uploadFrameToBuffer(
+            vkSetup, 0, stagingBuffer0, bufferA,
+            recordingMetadata.frames[windowStart].frameIndex, particleCount);
+
+        FrameHeader h1 = uploadFrameToBuffer(
+            vkSetup, 1, stagingBuffer1, bufferB,
+            recordingMetadata.frames[windowStart + 1].frameIndex, particleCount);
+
+        FrameHeader h2 = uploadFrameToBuffer(
+            vkSetup, 0, stagingBuffer0, bufferC,
+            recordingMetadata.frames[windowStart + 2].frameIndex, particleCount);
+
+        // 4. Reset FrameManager and position simulationTime on targetPos
+        frameManager.reset(
+            recordingMetadata.frames[windowStart].frameIndex,     h0.simulationTime,
+            recordingMetadata.frames[windowStart + 1].frameIndex, h1.simulationTime,
+            recordingMetadata.frames[windowStart + 2].frameIndex, h2.simulationTime
+        );
+
+        if (targetPos == windowStart)
+        {
+            uiState.simulationTime = static_cast<double>(h0.simulationTime);
+        }
+        else if (targetPos == windowStart + 1)
+        {
+            frameManager.advancePair(); // Active pair is now (windowStart+1, windowStart+2)
+            uiState.simulationTime = static_cast<double>(h1.simulationTime);
+        }
+        else // targetPos == totalFrames - 1 (very last frame)
+        {
+            frameManager.advancePair(); // Active pair is now (totalFrames-2, totalFrames-1)
+            uiState.simulationTime = static_cast<double>(h2.simulationTime);
+            uiState.isPlaying      = false;
+        }
+
+        // 5. Clear pending upload state and restart the loader from windowStart + 3
+        pendingFrame          = QueuedFrame{};
+        hasPendingFrame       = false;
+        waitingForLoadedFrame = false;
+        nextUploadSlot        = 1;
+
+        {
+            std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
+            while (!frameLoadingQueue.frames.empty())
+                frameLoadingQueue.frames.pop();
+            frameLoadingQueue.finished      = false;
+            frameLoadingQueue.stopRequested = false;
+            frameLoadingQueue.loadingError  = nullptr;
+        }
+
+        const uint32_t nextLoadPos = windowStart + 3;
+        const uint32_t remaining   = (nextLoadPos < totalFrames) ? (totalFrames - nextLoadPos) : 0;
+
+        loaderThread = std::thread([&, nextLoadPos, remaining]()
+        {
+            frameLoadingWorker(
+                frameLoadingQueue,
+                recordingMetadata,
+                nextLoadPos,
+                remaining
+            );
+        });
+    };
     //keep the window open
     while (!glfwWindowShouldClose(window))
     {
         glfwPollEvents();
 
         updatePlaybackAndUI(lastTime, fps, uiState, ui, camera, extend, frameManager);
+
+        if (uiState.requestSeek)
+        {
+            seekToFrame(static_cast<uint32_t>(std::max(0, uiState.seekTargetFrame)));
+            uiState.requestSeek = false;
+        }
 
         VkFence currentFence = VK_NULL_HANDLE;
         if (!acquireNextSwapchainImage(device, swapchain, frameSync, currentFrame, imageIndex, currentFence))

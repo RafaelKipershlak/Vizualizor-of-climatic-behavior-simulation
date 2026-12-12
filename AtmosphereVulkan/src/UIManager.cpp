@@ -344,7 +344,7 @@ void UIManager::drawLayersPanel(UIState& state, float topY, float bottomH, float
         ImGui::Spacing();
 
         float availW  = ImGui::GetContentRegionAvail().x;
-        float labelW  = 96.0f;
+        float labelW  = 108.0f;
         float valueW  = 46.0f;
         float sliderW = std::max(60.0f, availW - labelW - valueW - 12.0f);
 
@@ -448,17 +448,55 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
 
         ImGui::Spacing();
 
+        const int maxFrame = std::max(0, state.totalFrames - 1);
+        int   displayFrame = state.currentFrame;
+        float displayAlpha = state.alpha;
+        if (displayAlpha >= 0.999f && displayFrame < maxFrame)
+        {
+            displayFrame += 1;
+            displayAlpha  = 0.0f;
+        }
+
         // Transport buttons
         ImVec2 btnSz(32.0f, 26.0f);
-        if (ImGui::Button(state.isPlaying ? "||" : ">", btnSz)) state.isPlaying = !state.isPlaying;
+        if (ImGui::Button(state.isPlaying ? "||" : ">", btnSz))
+        {
+            state.isPlaying = !state.isPlaying;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip(state.isPlaying ? "Pause" : "Play");
+
         ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::Button("[]", btnSz)) { state.isPlaying = false; state.currentFrame = 0; state.alpha = 0.0f; }
+        if (ImGui::Button("[]", btnSz))
+        {
+            state.isPlaying       = false;
+            state.seekTargetFrame = 0;
+            state.requestSeek     = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stop (Frame 0)");
+
         ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::Button("|<", btnSz)) { state.currentFrame = 0; state.alpha = 0.0f; }
+        if (ImGui::Button("|<", btnSz))
+        {
+            state.seekTargetFrame = std::max(0, displayFrame - 1);
+            state.requestSeek     = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Previous Frame");
+
         ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::Button("<",  btnSz)) { state.currentFrame = std::max(0, state.currentFrame - 1); state.alpha = 0.0f; }
+        if (ImGui::Button("<", btnSz))
+        {
+            state.seekTargetFrame = displayFrame;
+            state.requestSeek     = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Restart Current Frame");
+
         ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::Button(">|", btnSz)) { state.currentFrame = std::min(state.totalFrames - 1, state.currentFrame + 1); state.alpha = 0.0f; }
+        if (ImGui::Button(">|", btnSz))
+        {
+            state.seekTargetFrame = std::min(maxFrame, displayFrame + 1);
+            state.requestSeek     = true;
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Next Frame");
 
         // Responsive scrub track
         ImGui::SameLine(0.0f, 16.0f);
@@ -468,26 +506,54 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
         float trackMidY = trackPos.y + 13.0f;
 
         ImGui::InvisibleButton("##TimelineTrack", ImVec2(trackW, 30.0f));
-        if (ImGui::IsItemActive())
+        const bool isHovering = ImGui::IsItemHovered();
+        const bool isDragging = ImGui::IsItemActive();
+
+        int hoverFrame = displayFrame;
+        if (isHovering || isDragging)
         {
             float rel = std::clamp((ImGui::GetIO().MousePos.x - trackPos.x) / trackW, 0.0f, 1.0f);
-            state.currentFrame = static_cast<int>(rel * static_cast<float>(std::max(1, state.totalFrames - 1)));
-            state.alpha = 0.0f;
+            hoverFrame = static_cast<int>(std::round(rel * static_cast<float>(maxFrame)));
+            ImGui::SetTooltip("Frame %d", hoverFrame);
+        }
+
+        // Trigger the GPU seek once on mouse release so dragging stays smooth
+        if (ImGui::IsItemDeactivated())
+        {
+            state.seekTargetFrame = hoverFrame;
+            state.requestSeek     = true;
         }
 
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddLine(ImVec2(trackPos.x, trackMidY), ImVec2(trackPos.x + trackW, trackMidY), makeU32(65, 82, 110, 255, lin), 2.0f);
 
-        const int totalTicks = 24;
-        for (int i = 0; i <= totalTicks; i++)
+        // Draw one tick mark per actual simulation frame
+        const int tickCount = std::max(1, maxFrame);
+        const int tickStep  = std::max(1, tickCount / 50);
+        for (int i = 0; i <= tickCount; i += tickStep)
         {
-            float tx = trackPos.x + (static_cast<float>(i) / totalTicks) * trackW;
-            float h  = (i % 6 == 0) ? 7.0f : 3.5f;
+            float tx = trackPos.x + (static_cast<float>(i) / static_cast<float>(tickCount)) * trackW;
+            bool major = (state.totalFrames <= 20) || (i % 5 == 0) || (i == tickCount);
+            float h  = major ? 7.0f : 4.0f;
             dl->AddLine(ImVec2(tx, trackMidY - h), ImVec2(tx, trackMidY + h), makeU32(85, 105, 135, 220, lin), 1.0f);
         }
 
-        float progress = (state.totalFrames > 1)
-            ? (static_cast<float>(state.currentFrame) + state.alpha) / static_cast<float>(state.totalFrames - 1)
+        // Subtle hover snap marker
+        if (isHovering && !isDragging && maxFrame > 0)
+        {
+            float hx = trackPos.x + (static_cast<float>(hoverFrame) / static_cast<float>(maxFrame)) * trackW;
+            dl->AddRectFilled(ImVec2(hx - 2.0f, trackMidY - 8.0f), ImVec2(hx + 2.0f, trackMidY + 8.0f), makeU32(150, 195, 255, 140, lin), 2.0f);
+        }
+        
+
+       // Playhead knob (stays on target frame while dragging AND on the release/button-click frame)
+        const bool useSeekPreview = isDragging || state.requestSeek;
+        const int  previewFrame   = isDragging ? hoverFrame : state.seekTargetFrame;
+
+        float progress = (maxFrame > 0)
+            ? (useSeekPreview
+                ? static_cast<float>(previewFrame) / static_cast<float>(maxFrame)
+                : (static_cast<float>(displayFrame) + displayAlpha) / static_cast<float>(maxFrame))
             : 0.0f;
         float knobX = trackPos.x + std::clamp(progress, 0.0f, 1.0f) * trackW;
         ImU32 accentCol = makeU32(56, 145, 255, 255, lin);
@@ -496,8 +562,8 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
 
         char startLbl[24], midLbl[32], endLbl[24];
         snprintf(startLbl, sizeof(startLbl), "Frame 0");
-        snprintf(midLbl,   sizeof(midLbl),   "Frame %d (a=%.2f)", state.currentFrame, state.alpha);
-        snprintf(endLbl,   sizeof(endLbl),   "Frame %d", std::max(0, state.totalFrames - 1));
+        snprintf(midLbl,   sizeof(midLbl),   "Frame %d (a=%.2f)", useSeekPreview ? previewFrame : displayFrame, useSeekPreview ? 0.0f : displayAlpha);
+        snprintf(endLbl,   sizeof(endLbl),   "Frame %d", maxFrame);
 
         ImU32 tickTextCol = makeU32(140, 155, 180, 255, lin);
         float midW = ImGui::CalcTextSize(midLbl).x;

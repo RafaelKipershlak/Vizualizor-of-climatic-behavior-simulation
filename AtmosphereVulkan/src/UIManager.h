@@ -29,6 +29,10 @@ struct UIState
     float       playbackSpeed = 1.0f;
     float       secondsPerFrame = 10.0f;
     double      simulationTime = 0.0; // represents the timestamp currently being displayed.
+
+    // Seek request handled by drawingIn3D.cpp
+    bool        requestSeek     = false;
+    int         seekTargetFrame = 0;
 };
 
 class UIManager
