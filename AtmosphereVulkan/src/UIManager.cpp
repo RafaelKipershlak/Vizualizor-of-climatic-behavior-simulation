@@ -180,17 +180,24 @@ void UIManager::drawUI(UIState& state, float fps)
     ImGui::NewFrame();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
+
     const float headerH = 34.0f;
     const float leftW = std::clamp(vp->Size.x * 0.22f, 300.0f, 340.0f);
-
-    // In drawLayersPanel():
-    float labelW = 108.0f;
     const float bottomH = state.showTimelinePanel ? 98.0f : 0.0f;
+    const float rightW = std::clamp(vp->Size.x * 0.25f, 300.0f, 360.0f);
 
     drawHeaderBar(state, fps);
 
-    if (state.showLayersPanel)   drawLayersPanel(state, headerH, bottomH, leftW);
-    if (state.showTimelinePanel) drawTimelinePanel(state, bottomH);
+    if (state.showLayersPanel)
+        drawLayersPanel(state, headerH, bottomH, leftW);
+
+    drawNavigationToolbar(state, headerH, bottomH, leftW, rightW);
+
+    if (state.showInfoPanel)
+        drawInfoPanel(state, headerH, bottomH, rightW);
+
+    if (state.showTimelinePanel)
+        drawTimelinePanel(state, bottomH);
 }
 
 void UIManager::render(VkCommandBuffer commandBuffer)
@@ -552,4 +559,314 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
         );
     }
     ImGui::End();
+}
+
+// =========================================================================
+// Panel 3: Viewport Navigation Toolbar
+// =========================================================================
+void UIManager::drawNavigationToolbar(
+    UIState& state,
+    float topY,
+    float bottomH,
+    float leftW,
+    float rightW)
+{
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+
+    constexpr float pad = 8.0f;
+    constexpr float toolbarW = 58.0f;
+    constexpr float buttonSize = 40.0f;
+    constexpr float compassClearance = 80.0f;
+
+    const float toolbarX = vp->Pos.x + vp->Size.x - rightW - toolbarW;
+    const float toolbarY = vp->Pos.y + topY + pad;
+
+    const float availableHeight =
+        vp->Size.y - topY - bottomH - compassClearance - pad * 2.0f;
+
+    const float toolbarH = std::max(120.0f, availableHeight);
+
+    ImGui::SetNextWindowPos(
+        ImVec2(toolbarX, toolbarY),
+        ImGuiCond_Always
+    );
+
+    ImGui::SetNextWindowSize(
+        ImVec2(toolbarW, toolbarH),
+        ImGuiCond_Always
+    );
+
+    ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse |
+        ImGuiWindowFlags_NoSavedSettings;
+
+    if (ImGui::Begin("NavigationToolbar", nullptr, flags))
+    {
+        const bool lin = useLinearColors;
+
+        ImGui::SetCursorPosX(
+            (ImGui::GetWindowWidth() - ImGui::CalcTextSize("VIEW").x) * 0.5f
+        );
+
+        ImGui::TextDisabled("VIEW");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        const float buttonX =
+            (ImGui::GetWindowWidth() - buttonSize) * 0.5f;
+
+        ImGui::SetCursorPosX(buttonX);
+
+        const bool orbitActive =
+            state.activeNavigationTool == NavigationTool::Orbit;
+
+        if (orbitActive)
+        {
+            ImGui::PushStyleColor(
+                ImGuiCol_Button,
+                makeColor(45, 115, 220, 1.0f, lin)
+            );
+        }
+
+        if (ImGui::Button("O", ImVec2(buttonSize, buttonSize)))
+        {
+            state.activeNavigationTool = NavigationTool::Orbit;
+        }
+
+        if (orbitActive)
+            ImGui::PopStyleColor();
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Orbit / Rotate");
+
+        ImGui::SetCursorPosX(buttonX);
+
+        const bool panActive =
+            state.activeNavigationTool == NavigationTool::Pan;
+
+        if (panActive)
+        {
+            ImGui::PushStyleColor(
+                ImGuiCol_Button,
+                makeColor(45, 115, 220, 1.0f, lin)
+            );
+        }
+
+        if (ImGui::Button("P", ImVec2(buttonSize, buttonSize)))
+        {
+            state.activeNavigationTool = NavigationTool::Pan;
+        }
+
+        if (panActive)
+            ImGui::PopStyleColor();
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Pan");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::SetCursorPosX(buttonX);
+
+        if (ImGui::Button("+", ImVec2(buttonSize, buttonSize)))
+        {
+            state.requestZoomIn = true;
+        }
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Zoom In");
+
+        ImGui::SetCursorPosX(buttonX);
+
+        if (ImGui::Button("-", ImVec2(buttonSize, buttonSize)))
+        {
+            state.requestZoomOut = true;
+        }
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Zoom Out");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::SetCursorPosX(buttonX);
+
+        if (ImGui::Button("R", ImVec2(buttonSize, buttonSize)))
+        {
+            state.requestResetView = true;
+        }
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Reset / Fit View");
+    }
+
+    ImGui::End();
+}
+
+void UIManager::drawInfoPanel(
+    UIState& state,
+    float topY,
+    float bottomH,
+    float rightW)
+{
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+
+    const float panelX = vp->Pos.x + vp->Size.x - rightW;
+    const float panelY = vp->Pos.y + topY;
+    const float panelH = vp->Size.y - topY - bottomH;
+
+    ImGui::SetNextWindowPos(ImVec2(panelX, panelY), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(rightW, panelH), ImGuiCond_Always);
+
+    ImGui::Begin(
+        "Information",
+        nullptr,
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove
+    );
+
+    auto drawStatRow = [](const char* label, const char* value)
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", label);
+            ImGui::SameLine(170.0f);
+            ImGui::TextUnformatted(value);
+        };
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("SIMULATION METADATA");
+    ImGui::Spacing();
+
+    drawStatRow("Dataset", state.datasetName.c_str());
+    drawStatRow("Simulation Time", state.simTimestamp.c_str());
+
+    char valueBuffer[64];
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.2f km",
+        state.cameraAltitudeKm);
+    drawStatRow("Camera Altitude", valueBuffer);
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.4f",
+        state.centerLatitude);
+    drawStatRow("Center Latitude", valueBuffer);
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.4f",
+        state.centerLongitude);
+    drawStatRow("Center Longitude", valueBuffer);
+
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("PERFORMANCE & STATISTICS");
+    ImGui::Spacing();
+
+    valueBuffer[64];
+
+    // Active particles
+    snprintf(valueBuffer, sizeof(valueBuffer), "%u",
+        state.activeParticles);
+    drawStatRow("Active Particles", valueBuffer);
+
+    // Visible particles
+    snprintf(valueBuffer, sizeof(valueBuffer), "%u",
+        state.visibleParticles);
+    drawStatRow("Visible Particles", valueBuffer);
+
+    // Frame time
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.2f ms",
+        state.frameTimeMs);
+    drawStatRow("Frame Time", valueBuffer);
+
+    ImGui::Spacing();
+
+    // Compute Load
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Compute Load");
+    ImGui::SameLine(170.0f);
+
+    ImGui::PushItemWidth(-1.0f);
+    ImGui::ProgressBar(
+        std::clamp(state.computeLoadPercent / 100.0f, 0.0f, 1.0f),
+        ImVec2(-1.0f, 16.0f),
+        nullptr
+    );
+    ImGui::PopItemWidth();
+
+    ImGui::Spacing();
+
+    // GPU Memory
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("GPU Memory (VRAM)");
+    ImGui::SameLine(170.0f);
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.1f MB / 8192 MB",
+        state.gpuMemoryMB);
+
+    ImGui::ProgressBar(
+        std::clamp(state.gpuMemoryMB / 8192.0f, 0.0f, 1.0f),
+        ImVec2(-1.0f, 16.0f),
+        valueBuffer
+    );
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("SCIENTIFIC ANALYTICS");
+    ImGui::Spacing();
+
+    const float chartWidth = (ImGui::GetContentRegionAvail().x - 12.0f) / 2.0f;
+    const ImVec2 chartSize(chartWidth, 105.0f);
+
+    // Temperature Distribution
+    ImGui::BeginChild("TemperatureChart", chartSize, true);
+    ImGui::Text("Temperature");
+    ImGui::TextDisabled("Distribution (°C)");
+    ImGui::Separator();
+    if (ImGui::Button("Generate##Temperature"))
+        state.requestTemperatureHistogram = true;
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+
+    // Wind Speed Distribution
+    ImGui::BeginChild("WindChart", chartSize, true);
+    ImGui::Text("Wind Speed");
+    ImGui::TextDisabled("Distribution (m/s)");
+    ImGui::Separator();
+    if (ImGui::Button("Generate##Wind"))
+        state.requestWindHistogram = true;
+    ImGui::EndChild();
+
+    // Humidity Distribution
+    ImGui::BeginChild("HumidityChart", chartSize, true);
+    ImGui::Text("Humidity");
+    ImGui::TextDisabled("Distribution (g/kg)");
+    ImGui::Separator();
+    if (ImGui::Button("Generate##Humidity"))
+        state.requestHumidityHistogram = true;
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+
+    // Vertical Temperature Profile
+    ImGui::BeginChild("TemperatureProfileChart", chartSize, true);
+    ImGui::Text("Vertical Profile");
+    ImGui::TextDisabled("Altitude vs Temperature");
+    ImGui::Separator();
+    if (ImGui::Button("Generate##Profile"))
+        state.requestTemperatureProfile = true;
+    ImGui::EndChild();
+
+    ImGui::End();
+
+
 }

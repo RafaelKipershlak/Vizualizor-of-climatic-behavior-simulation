@@ -45,6 +45,13 @@ struct PushConstants
 
 static_assert(sizeof(PushConstants) == 64);
 
+struct ParticlePushConstants
+{
+    float renderScale;
+};
+
+static_assert(sizeof(ParticlePushConstants) == 4);
+
 // =========================================================================
 // 1. EarthVertex (3D Globe Mesh)
 // =========================================================================

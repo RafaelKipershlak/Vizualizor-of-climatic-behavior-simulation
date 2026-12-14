@@ -4,6 +4,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <vector>
+#include <algorithm>
 
 class Camera
 {
@@ -21,8 +22,10 @@ public:
 	void setLastMouseY(double newMouseY) { lastMouseY = newMouseY; };
 
 	void updateCameraYaw(double mouseX, double mouseY);
+	void updateCameraPan(double mouseX, double mouseY);
 	void updateHorizontalPosition(float units) { cameraPosRight += units; };
 	void updateVerticalPosition(float units) { cameraPosForward += units; };
+	void updateZoom(float units);
 	void updateCameraYaw();
 	void updateCameraPitch();
 
@@ -42,7 +45,7 @@ public:
 			{ c,               s * sp,  s * cp,            0.0f },
 			{ 0.0f,            cp,      -sp,               0.0f },
 			{ -s,              c * sp,  c * cp,            0.0f },
-			{ cameraPosRight,  0.0f,    cameraPosForward,  1.0f }
+			{ cameraPosRight,  cameraPosUp, cameraPosForward,  1.0f }
 		} };
 	}
 
@@ -69,4 +72,5 @@ private:
 	float mouseSensitivity;
 	float cameraPosForward;
 	float cameraPosRight;
+	float cameraPosUp;
 };

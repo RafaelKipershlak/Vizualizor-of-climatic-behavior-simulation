@@ -238,6 +238,7 @@ static GraphicsPipeline createParticlePipeline(
     particleConfig.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
     particleConfig.depthWriteEnable = VK_FALSE; // Depth-tested against Earth, but particles don't block each other
     particleConfig.blendingEnable = VK_TRUE;    // Smooth alpha blending for soft circular dots
+    particleConfig.pushConstantSize = sizeof(float);
 
     return GraphicsPipeline(
         device,
@@ -276,6 +277,7 @@ static GraphicsPipeline createEarthPipeline(
     meshConfig.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; // means every three vertices form a triangle.
     meshConfig.depthWriteEnable = VK_TRUE; // means depth values are written.
     meshConfig.blendingEnable = VK_FALSE; // means blending is disabled.
+    meshConfig.pushConstantSize = sizeof(PushConstants);
 
     return GraphicsPipeline(
         device,
@@ -1809,19 +1811,41 @@ static bool acquireNextSwapchainImage(
 static void processCameraInputAndUpdateBuffer(
     GLFWwindow* window,
     UIManager& ui,
+    UIState& uiState,
     Camera& camera,
     VulkanBuffer& cameraBuffer)
 {
     //angleX += 0.01f;
     //angleY += 0.01f;
 
-    if (!ui.wantsMouse() && glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS)
+    if (!ui.wantsMouse())
     {
-        double mouseX, mouseY;
+        const bool leftMousePressed =
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
 
-        glfwGetCursorPos(window, &mouseX, &mouseY);
+        const bool rightMousePressed =
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
 
-        camera.updateCameraYaw(mouseX, mouseY);
+        if (leftMousePressed || rightMousePressed)
+        {
+            double mouseX, mouseY;
+            glfwGetCursorPos(window, &mouseX, &mouseY);
+
+            if (leftMousePressed)
+            {
+                // Existing behavior: left-click rotates the camera.
+                camera.updateCameraYaw(mouseX, mouseY);
+            }
+            else
+            {
+                // New behavior: right-click pans the camera.
+                camera.updateCameraPan(mouseX, mouseY);
+            }
+        }
+        else
+        {
+            camera.setFirstMouse(true);
+        }
     }
     else
     {
@@ -1849,6 +1873,20 @@ static void processCameraInputAndUpdateBuffer(
         {
             camera.updateVerticalPosition(-0.1f); // move backwards
         }
+    }
+
+    constexpr float zoomStep = 0.5f;
+
+    if (uiState.requestZoomIn)
+    {
+        camera.updateZoom(zoomStep);
+        uiState.requestZoomIn = false;
+    }
+
+    if (uiState.requestZoomOut)
+    {
+        camera.updateZoom(-zoomStep);
+        uiState.requestZoomOut = false;
     }
 
     // Update the camera's yaw and pitch based on mouse movement
@@ -1882,6 +1920,7 @@ static void recordAndSubmitFrame(
     const VulkanBuffer& indicesBuffer,
     uint32_t indexCount,
     const Camera::Mat4& model,
+    float renderScale,
     ComputeShaders& particleInterpolationCompute,
     const VulkanBuffer& renderQueue,
     uint32_t particleCount,
@@ -2095,6 +2134,19 @@ static void recordAndSubmitFrame(
 
         // --- Draw Climate Particles ---
         particlePipeline.bind(commandBuffer);
+
+        // Pass the shared render scale to the particle vertex shader.
+        ParticlePushConstants particlePushConstants{};
+        particlePushConstants.renderScale = renderScale;
+
+        vkCmdPushConstants(
+            commandBuffer,
+            particlePipeline.getPipelineLayout(),
+            VK_SHADER_STAGE_VERTEX_BIT,
+            0,
+            sizeof(ParticlePushConstants),
+            &particlePushConstants
+        );
 
         vkCmdBindDescriptorSets(
             commandBuffer,
@@ -2347,13 +2399,6 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     std::vector<uint32_t> indices = generateSphereIndices(slices, stacks);
 
-    Camera::Mat4 model = { {
-        {{1.0f, 0.0f, 0.0f, 0.0f}},
-        {{0.0f, 1.0f, 0.0f, 0.0f}},
-        {{0.0f, 0.0f, 1.0f, 0.0f}},
-        {{0.0f, 0.0f, 0.0f, 1.0f}}
-    } };
-
     VkDeviceSize vBufferSize = sizeof(EarthVertex) * vertices.size();
 
     VulkanBuffer vStagingBuffer(
@@ -2450,6 +2495,27 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         throw std::runtime_error(
             "Recording must contain at least three frames.");
     }
+
+    // Desired Earth radius in render-space units.
+    // This can later be controlled by the Camera & View UI.
+    const float renderedEarthRadius = 1.0f;
+
+    if (!std::isfinite(recordingMetadata.radius) ||
+        recordingMetadata.radius <= 0.0)
+    {
+        throw std::runtime_error("Invalid recording Earth radius.");
+    }
+
+    const float renderScale =
+        renderedEarthRadius /
+        static_cast<float>(recordingMetadata.radius);
+
+    Camera::Mat4 model = { {
+        { { renderedEarthRadius, 0.0f, 0.0f, 0.0f } },
+        { { 0.0f, renderedEarthRadius, 0.0f, 0.0f } },
+        { { 0.0f, 0.0f, renderedEarthRadius, 0.0f } },
+        { { 0.0f, 0.0f, 0.0f, 1.0f } }
+    } };
 
     // ============================================
     // Step A - Map and validate the particle frame
@@ -3052,7 +3118,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
         uiState.currentFrame = static_cast<int>(frameManager.getFirstFrame().frameIndex);
 
-        processCameraInputAndUpdateBuffer(window, ui, camera, cameraBuffer);
+        processCameraInputAndUpdateBuffer(window, ui, uiState, camera, cameraBuffer);
 
         recordAndSubmitFrame(
             vkSetup,
@@ -3069,6 +3135,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             indicesBuffer,
             static_cast<uint32_t>(indices.size()),
             model,
+            renderScale,
 
             particleInterpolationCompute,
             renderQueue,

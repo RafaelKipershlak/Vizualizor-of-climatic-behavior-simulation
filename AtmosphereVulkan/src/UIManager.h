@@ -6,6 +6,12 @@
 
 struct GLFWwindow;
 
+enum class NavigationTool
+{
+    Pan,
+    Orbit
+};
+
 struct UIState
 {
     // Panel 0: Header Bar
@@ -18,6 +24,33 @@ struct UIState
     float    particleSize    = 2.5f;
     float    opacity         = 0.75f;
     int      colorMapMode    = 0; // 0 = Temp, 1 = WindSpeed, 2 = Humidity, 3 = LatentHeat
+
+    // Panel 3: Viewport Navigation
+    NavigationTool activeNavigationTool = NavigationTool::Orbit;
+    bool requestZoomIn = false;
+    bool requestZoomOut = false;
+
+    // Panel 4: Information and Metadata
+    bool showInfoPanel = true;
+
+    // Simulation Metadata
+    std::string datasetName = "No dataset loaded";
+    float cameraAltitudeKm = 0.0f;
+    float centerLatitude = 0.0f;
+    float centerLongitude = 0.0f;
+
+    // Performance and Statistics
+    uint32_t activeParticles = 0;
+    uint32_t visibleParticles = 0;
+    float frameTimeMs = 0.0f;
+    float computeLoadPercent = 0.0f;
+    float gpuMemoryMB = 0.0f;
+
+    // Scientific Analytics: on-demand generation
+    bool requestTemperatureHistogram = false;
+    bool requestWindHistogram = false;
+    bool requestHumidityHistogram = false;
+    bool requestTemperatureProfile = false;
 
     // Panel 5: Bottom Spatio-Temporal Timeline & Playback
     std::string simTimestamp  = "2025-05-20 12:00:00 UTC";
@@ -43,6 +76,8 @@ private:
     void drawHeaderBar(UIState& state, float fps);
     void drawLayersPanel(UIState& state, float topY, float bottomH, float leftW);
     void drawTimelinePanel(UIState& state, float bottomH);
+    void drawNavigationToolbar(UIState& state, float topY, float bottomH, float leftW, float rightW);
+    void drawInfoPanel(UIState& state, float topY, float bottomH, float rightW);
 
 public:
     UIManager(
