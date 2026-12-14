@@ -37,6 +37,7 @@
 #include <utility>
 #include <nlohmann/json.hpp>
 #include <limits>
+#include "TemperatureHistogramCompute.h"
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -2341,6 +2342,25 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     VkDevice device = vkSetup->getDevice();
     VkPhysicalDevice physicalDevice = vkSetup->getPhysicalDevice();
 
+    struct RenderedFrameMetadata
+    {
+        bool valid = false;
+        double simulationTime = 0.0;
+        uint32_t firstFrameIndex = 0;
+        uint32_t secondFrameIndex = 0;
+        float alpha = 0.0f;
+    };
+
+    // Added for label 4
+    RenderedFrameMetadata lastRenderedMetadata;
+    TemperatureAnalyticsResult temperatureSnapshot{};
+    bool hasTemperatureSnapshot = false;
+    double snapshotSimulationTime = 0.0;
+    uint32_t snapshotFirstFrame = 0;
+    uint32_t snapshotSecondFrame = 0;
+    float snapshotAlpha = 0.0f;
+    bool temperatureSnapshotIsStale = false;
+
     // 1. Create surface
     VulkanSurface surface(vkSetup->getInstance(), window, physicalDevice, vkSetup->getGraphicsFamily());
 
@@ -2693,6 +2713,16 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         "shaders/particle_interpolate.comp.spv"
     );
 
+    TemperatureHistogramCompute temperatureHistogramCompute(
+        device,
+        physicalDevice,
+        renderQueue,
+        particleCount,
+        "shaders/temperature_range.comp.spv",
+        "shaders/temperature_range_finalize.comp.spv",
+        "shaders/temperature_histogram.comp.spv"
+    );
+
     // Initial upload of Frame A using slot 0.
     uploadParticleDataToGpu(
         vkSetup,
@@ -2824,6 +2854,113 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 framebufferResized
             );
             continue;
+        }
+
+        if (uiState.requestTemperatureHistogram)
+        {
+            // Consume the request, even if analytics cannot run.
+            uiState.requestTemperatureHistogram = false;
+
+            // Analytics must only run while paused.
+            if (!uiState.isPlaying && lastRenderedMetadata.valid)
+            {
+                bool analyticsOk = false;
+
+                if (vkSetup->StartAnalyticsRecording())
+                {
+                    VkCommandBuffer analyticsCmd =
+                        vkSetup->getAnalyticsCommandBuffer();
+
+                    const VkDeviceSize particleBufferSize =
+                        static_cast<VkDeviceSize>(particleCount) *
+                        sizeof(Particle);
+
+                    // Make the previous interpolation output available to analytics.
+                    Sync::bufferBarrier(
+                        analyticsCmd,
+                        renderQueue.getBuffer(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT,
+                        0,
+                        particleBufferSize
+                    );
+
+                    bool recordingOk =
+                        temperatureHistogramCompute.recordDispatch(analyticsCmd);
+
+                    if (recordingOk)
+                    {
+                        // Ensure analytics has finished reading renderQueue
+                        // before a later interpolation writes to it.
+                        Sync::bufferBarrier(
+                            analyticsCmd,
+                            renderQueue.getBuffer(),
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_WRITE_BIT,
+                            0,
+                            particleBufferSize
+                        );
+
+                        recordingOk =
+                            temperatureHistogramCompute.recordReadback(analyticsCmd);
+                    }
+
+                    // End recording even if one of the recording operations failed.
+                    bool stoppedOk = vkSetup->StopAnalyticsRecording();
+
+                    if (recordingOk &&
+                        stoppedOk &&
+                        vkSetup->submitAnalyticsCommandBuffer() &&
+                        vkSetup->waitForAnalyticsCompletion())
+                    {
+                        TemperatureAnalyticsResult newResult{};
+
+                        //This copies the results only after successful GPU execution and readback. When playback resumes, the histogram data remains unchanged.
+                        if (temperatureHistogramCompute.getResults(newResult))
+                        {
+                            // Keep the complete analytics snapshot.
+                            temperatureSnapshot = newResult;
+                            hasTemperatureSnapshot = true;
+                            temperatureSnapshotIsStale = false;
+
+                            // Store snapshot metadata.
+                            snapshotSimulationTime = lastRenderedMetadata.simulationTime;
+                            snapshotFirstFrame = lastRenderedMetadata.firstFrameIndex;
+                            snapshotSecondFrame = lastRenderedMetadata.secondFrameIndex;
+                            snapshotAlpha = lastRenderedMetadata.alpha;
+
+                            // Transfer results to the UI.
+                            uiState.hasTemperatureHistogram = true;
+                            uiState.temperatureHistogramIsStale = false;
+
+                            uiState.temperatureMin = newResult.minTemperature;
+                            uiState.temperatureMax = newResult.maxTemperature;
+                            uiState.temperatureValidCount = newResult.validCount;
+
+                            for (size_t i = 0; i < 64; ++i)
+                            {
+                                uiState.temperatureHistogramBins[i] = newResult.bins[i];
+                            }
+
+                            uiState.temperatureSnapshotTime = snapshotSimulationTime;
+                            uiState.temperatureSnapshotFirstFrame = snapshotFirstFrame;
+                            uiState.temperatureSnapshotSecondFrame = snapshotSecondFrame;
+                            uiState.temperatureSnapshotAlpha = snapshotAlpha;
+
+                            analyticsOk = true;
+                        }
+                    }
+                }
+
+                if (!analyticsOk)
+                {
+                    std::cerr << "Temperature histogram generation failed.\n";
+                }
+            }
         }
 
         // Check whether the active frame pair has finished.
@@ -3149,6 +3286,34 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             currentFence
         );
 
+        lastRenderedMetadata.valid = true;
+        lastRenderedMetadata.simulationTime = uiState.simulationTime;
+        lastRenderedMetadata.firstFrameIndex =
+            frameManager.getFirstFrame().frameIndex;
+        lastRenderedMetadata.secondFrameIndex =
+            frameManager.getSecondFrame().frameIndex;
+        lastRenderedMetadata.alpha = uiState.alpha;
+
+        if (hasTemperatureSnapshot)
+        {
+            constexpr double timeEpsilon = 1e-9;
+            constexpr float alphaEpsilon = 1e-6f;
+
+            const bool stateChanged =
+                std::abs(lastRenderedMetadata.simulationTime -
+                    snapshotSimulationTime) > timeEpsilon ||
+                lastRenderedMetadata.firstFrameIndex != snapshotFirstFrame ||
+                lastRenderedMetadata.secondFrameIndex != snapshotSecondFrame ||
+                std::abs(lastRenderedMetadata.alpha -
+                    snapshotAlpha) > alphaEpsilon;
+
+            if (stateChanged)
+            {
+                temperatureSnapshotIsStale = true;
+                uiState.temperatureHistogramIsStale = true;
+            }
+        }
+
         if (presentFrame(vkSetup, swapchain, frameSync, currentFrame, imageIndex, framebufferResized))
         {
             recreateSwapchain(
@@ -3292,6 +3457,20 @@ int runVisualizer()
         std::cout << "\n \033[0m";
 
         vkSetup.createCommandBuffers();
+
+        if (!vkSetup.createAnalyticsCommandBuffer())
+        {
+            throw std::runtime_error(
+                "Failed to create analytics command buffer!"
+            );
+        }
+
+        if (!vkSetup.createAnalyticsFence())
+        {
+            throw std::runtime_error(
+                "Failed to create analytics fence!"
+            );
+        }
 
         for (uint32_t slot = 0; slot < VulkanSetup::UPLOAD_SLOT_COUNT; ++slot)
         {

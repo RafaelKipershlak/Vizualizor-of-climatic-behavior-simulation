@@ -136,6 +136,13 @@ VulkanSetup::VulkanSetup(uint32_t extensionCount, const char** extensions)
 		return;
 	}
 
+	if ((queueFamilies[graphicsFamily].queueFlags &
+		VK_QUEUE_COMPUTE_BIT) == 0)
+	{
+		std::cout << "Graphics queue does not support compute operations!\n";
+		return;
+	}
+
 	std::cout << "Queue Families Selected -> Graphics: " << graphicsFamily
               << " | Compute: " << computeFamily
               << " | Transfer: " << transferFamily << "\n";
@@ -894,6 +901,13 @@ VulkanSetup::~VulkanSetup() {
 				vkDestroyFence(device, fence, nullptr);
 			}
 		}
+
+		if (analyticsFence != VK_NULL_HANDLE)
+		{
+			vkDestroyFence(device, analyticsFence, nullptr);
+			analyticsFence = VK_NULL_HANDLE;
+		}
+
         vkDestroyDevice(device, nullptr);
     }
 
@@ -903,3 +917,263 @@ VulkanSetup::~VulkanSetup() {
 	}
 }
 
+bool VulkanSetup::createAnalyticsCommandBuffer()
+{
+	if (device == VK_NULL_HANDLE ||
+		commandPool == VK_NULL_HANDLE)
+	{
+		std::cout << "Cannot allocate analytics command buffer: invalid device or command pool!\n";
+		return false;
+	}
+
+	if (analyticsCommandBuffer != VK_NULL_HANDLE)
+	{
+		std::cout << "Analytics command buffer already allocated!\n";
+		return true;
+	}
+
+	VkCommandBufferAllocateInfo allocInfo{};
+	allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	allocInfo.commandPool = commandPool;
+	allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	allocInfo.commandBufferCount = 1;
+
+	VkResult result = vkAllocateCommandBuffers(
+		device,
+		&allocInfo,
+		&analyticsCommandBuffer
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		analyticsCommandBuffer = VK_NULL_HANDLE;
+		std::cout << "Failed to allocate analytics command buffer!\n";
+		return false;
+	}
+
+	std::cout << "Analytics command buffer allocated successfully!\n";
+	return true;
+}
+
+bool VulkanSetup::createAnalyticsFence()
+{
+	if (device == VK_NULL_HANDLE)
+	{
+		std::cout << "Cannot create analytics fence: device is null!\n";
+		return false;
+	}
+
+	if (analyticsFence != VK_NULL_HANDLE)
+	{
+		std::cout << "Analytics fence already created!\n";
+		return true;
+	}
+
+	VkFenceCreateInfo fenceInfo{};
+	fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+
+	VkResult result = vkCreateFence(
+		device,
+		&fenceInfo,
+		nullptr,
+		&analyticsFence
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		analyticsFence = VK_NULL_HANDLE;
+		std::cout << "Failed to create analytics fence!\n";
+		return false;
+	}
+
+	std::cout << "Analytics fence created successfully!\n";
+	return true;
+}
+
+bool VulkanSetup::StartAnalyticsRecording()
+{
+	if (analyticsRecording)
+	{
+		std::cerr << "Analytics command buffer is already recording.\n";
+		return false;
+	}
+
+	if (analyticsSubmissionFailed)
+	{
+		std::cerr << "Analytics recording is disabled after submission failure.\n";
+		return false;
+	}
+
+	if (device == VK_NULL_HANDLE ||
+		analyticsCommandBuffer == VK_NULL_HANDLE ||
+		analyticsFence == VK_NULL_HANDLE)
+	{
+		std::cout << "Invalid analytics Vulkan handles!\n";
+		return false;
+	}
+
+	// Wait until the previous analytics submission has completed.
+	VkResult result = vkWaitForFences(
+		device,
+		1,
+		&analyticsFence,
+		VK_TRUE,
+		UINT64_MAX
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to wait for analytics fence!\n";
+		analyticsSubmissionFailed = true;
+		return false;
+	}
+
+	// Reset the command buffer only after its previous submission completed.
+	result = vkResetCommandBuffer(analyticsCommandBuffer, 0);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to reset analytics command buffer!\n";
+		analyticsSubmissionFailed = true;
+		return false;
+	}
+
+	VkCommandBufferBeginInfo beginInfo{};
+	beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+
+	result = vkBeginCommandBuffer(
+		analyticsCommandBuffer,
+		&beginInfo
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cout << "Failed to begin analytics command buffer recording!\n";
+		analyticsSubmissionFailed = true;
+		return false;
+	}
+
+	analyticsRecording = true;
+	analyticsCommandBufferReady = false;
+
+	return true;
+}
+
+bool VulkanSetup::StopAnalyticsRecording()
+{
+	if (analyticsSubmissionFailed ||
+		!analyticsRecording ||
+		analyticsCommandBuffer == VK_NULL_HANDLE)
+	{
+		std::cerr << "Invalid analytics recording state!\n";
+		return false;
+	}
+
+	VkResult result = vkEndCommandBuffer(analyticsCommandBuffer);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cerr << "Failed to finish analytics command buffer recording!\n";
+
+		analyticsRecording = false;
+		analyticsSubmissionFailed = true;
+		return false;
+	}
+
+	analyticsRecording = false;
+	analyticsCommandBufferReady = true;
+
+	return true;
+}
+
+bool VulkanSetup::submitAnalyticsCommandBuffer()
+{
+	if (analyticsSubmissionFailed)
+	{
+		std::cerr
+			<< "Analytics submission is disabled after a previous failure.\n";
+		return false;
+	}
+
+	if (device == VK_NULL_HANDLE ||
+		graphicsQueue == VK_NULL_HANDLE ||
+		analyticsCommandBuffer == VK_NULL_HANDLE ||
+		analyticsFence == VK_NULL_HANDLE)
+	{
+		std::cerr << "Invalid analytics submission handles!\n";
+		return false;
+	}
+
+	if (analyticsRecording || !analyticsCommandBufferReady)
+	{
+		std::cerr << "Analytics command buffer is not ready for submission.\n";
+		return false;
+	}
+
+	VkResult result = vkResetFences(
+		device,
+		1,
+		&analyticsFence
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cerr << "Failed to reset analytics fence!\n";
+		analyticsSubmissionFailed = true;
+		return false;
+	}
+
+	VkSubmitInfo submitInfo{};
+	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submitInfo.commandBufferCount = 1;
+	submitInfo.pCommandBuffers = &analyticsCommandBuffer;
+
+	result = vkQueueSubmit(
+		graphicsQueue,
+		1,
+		&submitInfo,
+		analyticsFence
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cerr << "Failed to submit analytics command buffer!\n";
+
+		analyticsSubmissionFailed = true;
+		return false;
+	}
+
+	analyticsCommandBufferReady = false;
+
+	return true;
+}
+
+bool VulkanSetup::waitForAnalyticsCompletion()
+{
+	if (device == VK_NULL_HANDLE ||
+		analyticsFence == VK_NULL_HANDLE ||
+		analyticsSubmissionFailed)
+	{
+		std::cerr << "Invalid analytics completion state!\n";
+		return false;
+	}
+
+	VkResult result = vkWaitForFences(
+		device,
+		1,
+		&analyticsFence,
+		VK_TRUE,
+		UINT64_MAX
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cerr << "Failed to wait for analytics completion!\n";
+		analyticsSubmissionFailed = true;
+		return false;
+	}
+
+	return true;
+}

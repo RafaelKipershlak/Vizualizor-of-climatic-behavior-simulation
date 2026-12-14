@@ -1,0 +1,90 @@
+
+#version 450
+
+struct Particle {
+    vec3 position;
+    float temperature;
+
+    vec3 velocity;
+    float internalEnergy;
+
+    uint typeIndex;
+    uint packedAttributes;
+};
+
+struct RangeResult {
+    float minTemperature;
+    float maxTemperature;
+    uint validCount;
+    uint padding;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ParticleBuffer {
+    Particle particles[];
+};
+
+layout(std430, set = 0, binding = 1) writeonly buffer PartialResults {
+    RangeResult results[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint particleCount;
+} pc;
+
+layout(local_size_x = 256) in;
+
+shared float sharedMin[256];
+shared float sharedMax[256];
+shared uint sharedCount[256];
+
+void main()
+{
+    uint localIndex = gl_LocalInvocationID.x;
+    uint globalIndex = gl_GlobalInvocationID.x;
+
+    float localMin = 3.402823466e+38;
+    float localMax = -3.402823466e+38;
+    uint localCount = 0;
+
+    if (globalIndex < pc.particleCount)
+    {
+        float temperature = particles[globalIndex].temperature;
+
+        if (!isnan(temperature) && !isinf(temperature))
+        {
+            localMin = temperature;
+            localMax = temperature;
+            localCount = 1;
+        }
+    }
+
+    sharedMin[localIndex] = localMin;
+    sharedMax[localIndex] = localMax;
+    sharedCount[localIndex] = localCount;
+
+    barrier();
+
+    for (uint stride = 128; stride > 0; stride >>= 1)
+    {
+        if (localIndex < stride)
+        {
+            sharedMin[localIndex] =
+                min(sharedMin[localIndex], sharedMin[localIndex + stride]);
+
+            sharedMax[localIndex] =
+                max(sharedMax[localIndex], sharedMax[localIndex + stride]);
+
+            sharedCount[localIndex] += sharedCount[localIndex + stride];
+        }
+
+        barrier();
+    }
+
+    if (localIndex == 0)
+    {
+        results[gl_WorkGroupID.x].minTemperature = sharedMin[0];
+        results[gl_WorkGroupID.x].maxTemperature = sharedMax[0];
+        results[gl_WorkGroupID.x].validCount = sharedCount[0];
+        results[gl_WorkGroupID.x].padding = 0;
+    }
+}

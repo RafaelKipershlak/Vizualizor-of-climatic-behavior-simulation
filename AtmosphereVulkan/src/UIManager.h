@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <vulkan/vulkan.h>
+#include <array>
 
 struct GLFWwindow;
 
@@ -51,6 +52,23 @@ struct UIState
     bool requestWindHistogram = false;
     bool requestHumidityHistogram = false;
     bool requestTemperatureProfile = false;
+
+    // Temperature Histogram Results
+    bool hasTemperatureHistogram = false;
+    bool temperatureHistogramIsStale = false;
+
+    float temperatureMin = 0.0f;
+    float temperatureMax = 0.0f;
+
+    uint32_t temperatureValidCount = 0;
+
+    std::array<uint32_t, 64> temperatureHistogramBins{};
+
+    // Snapshot metadata
+    double temperatureSnapshotTime = 0.0;
+    uint32_t temperatureSnapshotFirstFrame = 0;
+    uint32_t temperatureSnapshotSecondFrame = 0;
+    float temperatureSnapshotAlpha = 0.0f;
 
     // Panel 5: Bottom Spatio-Temporal Timeline & Playback
     std::string simTimestamp  = "2025-05-20 12:00:00 UTC";

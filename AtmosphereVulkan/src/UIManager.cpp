@@ -823,16 +823,199 @@ void UIManager::drawInfoPanel(
     ImGui::Text("SCIENTIFIC ANALYTICS");
     ImGui::Spacing();
 
-    const float chartWidth = (ImGui::GetContentRegionAvail().x - 12.0f) / 2.0f;
+    const float availablePanelWidth = ImGui::GetContentRegionAvail().x;
+    const float chartWidth = (availablePanelWidth - 12.0f) / 2.0f;
+    const float temperatureChartWidth = availablePanelWidth;
     const ImVec2 chartSize(chartWidth, 105.0f);
 
     // Temperature Distribution
-    ImGui::BeginChild("TemperatureChart", chartSize, true);
+    ImGui::BeginChild(
+        "TemperatureChart",
+        ImVec2(temperatureChartWidth, 210.0f),
+        true
+    );
+
     ImGui::Text("Temperature");
-    ImGui::TextDisabled("Distribution (°C)");
+    ImGui::TextDisabled("Distribution");
     ImGui::Separator();
+
+    ImGui::BeginDisabled(state.isPlaying);
+
     if (ImGui::Button("Generate##Temperature"))
         state.requestTemperatureHistogram = true;
+
+    ImGui::EndDisabled();
+
+    if (state.isPlaying)
+        ImGui::TextDisabled("Pause simulation to generate");
+
+    if (state.hasTemperatureHistogram)
+    {
+        ImGui::Spacing();
+
+        if (state.temperatureHistogramIsStale)
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.65f, 0.2f, 1.0f),
+                "Snapshot outdated");
+        else
+            ImGui::TextColored(
+                ImVec4(0.3f, 0.85f, 0.4f, 1.0f),
+                "Current snapshot");
+
+        ImGui::Text(
+            "Range: %.3f - %.3f",
+            state.temperatureMin,
+            state.temperatureMax);
+
+        ImGui::Text(
+            "Valid particles: %u",
+            state.temperatureValidCount);
+
+        // Reserve space for the histogram.
+        const float chartHeight = 65.0f;
+        const ImVec2 chartOrigin = ImGui::GetCursorScreenPos();
+        const float availableWidth = ImGui::GetContentRegionAvail().x;
+
+        ImGui::InvisibleButton(
+            "TemperatureHistogramArea",
+            ImVec2(availableWidth, chartHeight));
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+        const float maxBarHeight = chartHeight - 4.0f;
+        const float barWidth = availableWidth / 64.0f;
+
+        uint32_t maxBinCount = 0;
+
+        for (uint32_t count : state.temperatureHistogramBins)
+            maxBinCount = std::max(maxBinCount, count);
+
+        if (maxBinCount > 0)
+        {
+            for (uint32_t i = 0; i < 64; ++i)
+            {
+                const float normalizedHeight =
+                    static_cast<float>(state.temperatureHistogramBins[i]) /
+                    static_cast<float>(maxBinCount);
+
+                const float barHeight = normalizedHeight * maxBarHeight;
+
+                const ImVec2 barMin(
+                    chartOrigin.x + i * barWidth,
+                    chartOrigin.y + chartHeight - barHeight);
+
+                const ImVec2 barMax(
+                    chartOrigin.x + (i + 1) * barWidth - 1.0f,
+                    chartOrigin.y + chartHeight);
+
+                // Same temperature gradient used by the Color Mapping legend.
+                const ImU32 temperatureColors[4] = {
+                    makeU32(25,  75,  230, 255, useLinearColors),
+                    makeU32(30,  200, 230, 255, useLinearColors),
+                    makeU32(240, 215, 70,  255, useLinearColors),
+                    makeU32(235, 65,  30,  255, useLinearColors)
+                };
+
+                // Map each histogram bin to a position in the four-color gradient.
+                const float colorPosition =
+                    (static_cast<float>(i) / 63.0f) * 3.0f;
+
+                const int colorSegment = std::min(
+                    static_cast<int>(colorPosition),
+                    2);
+
+                const float colorAlpha = colorPosition - colorSegment;
+
+                const ImVec4 colorA =
+                    ImGui::ColorConvertU32ToFloat4(temperatureColors[colorSegment]);
+
+                const ImVec4 colorB =
+                    ImGui::ColorConvertU32ToFloat4(temperatureColors[colorSegment + 1]);
+
+                const ImVec4 interpolatedColor(
+                    colorA.x + (colorB.x - colorA.x) * colorAlpha,
+                    colorA.y + (colorB.y - colorA.y) * colorAlpha,
+                    colorA.z + (colorB.z - colorA.z) * colorAlpha,
+                    1.0f
+                );
+
+                const ImU32 barColor =
+                    ImGui::ColorConvertFloat4ToU32(interpolatedColor);
+
+                drawList->AddRectFilled(barMin, barMax, barColor);
+            }
+        }
+
+        // Five temperature scale labels.
+        const float minTemp = state.temperatureMin;
+        const float maxTemp = state.temperatureMax;
+        const float range = maxTemp - minTemp;
+
+        if (range > 0.0f)
+        {
+            const bool containsZero = minTemp < 0.0f && maxTemp > 0.0f;
+
+            float tickValues[5];
+            float tickPositions[5];
+
+            tickValues[0] = minTemp;
+            tickValues[1] = minTemp + range * 0.25f;
+            tickValues[3] = minTemp + range * 0.75f;
+            tickValues[4] = maxTemp;
+
+            tickPositions[0] = 0.0f;
+            tickPositions[1] = 0.25f;
+            tickPositions[3] = 0.75f;
+            tickPositions[4] = 1.0f;
+
+            if (containsZero)
+            {
+                tickValues[2] = 0.0f;
+                tickPositions[2] = (0.0f - minTemp) / range;
+            }
+            else
+            {
+                tickValues[2] = minTemp + range * 0.5f;
+                tickPositions[2] = 0.5f;
+            }
+
+            for (int i = 0; i < 5; ++i)
+            {
+                char label[32];
+                snprintf(label, sizeof(label), "%.2f", tickValues[i]);
+
+                const float textWidth = ImGui::CalcTextSize(label).x;
+
+                float x = chartOrigin.x +
+                    tickPositions[i] * availableWidth - textWidth * 0.5f;
+
+                x = std::clamp(
+                    x,
+                    chartOrigin.x,
+                    chartOrigin.x + availableWidth - textWidth
+                );
+
+                drawList->AddText(
+                    ImVec2(x, chartOrigin.y + chartHeight + 2.0f),
+                    IM_COL32(150, 165, 190, 255),
+                    label
+                );
+            }
+
+            ImGui::Dummy(ImVec2(availableWidth, 18.0f));
+        }
+        else
+        {
+            // All particles have the same temperature.
+            ImGui::TextDisabled("Constant temperature: %.2f", minTemp);
+        }
+    }
+    else
+    {
+        ImGui::Spacing();
+        ImGui::TextDisabled("No histogram generated");
+    }
+
     ImGui::EndChild();
 
     ImGui::SameLine();
