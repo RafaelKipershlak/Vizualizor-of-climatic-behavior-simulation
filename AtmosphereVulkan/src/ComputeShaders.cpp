@@ -257,17 +257,18 @@ ComputeShaders::ComputeShaders(
     const VulkanBuffer& bufferB,
     const VulkanBuffer& bufferC,
     const VulkanBuffer& renderQueue,
+    const VulkanBuffer& indirectDrawBuffer,
     const std::string& spvFileName) : device(device)
 {
     // --------------------------------------------------
-    // 1. Prepare the three buffer combinations
+    // 1. Prepare the three buffer combinations (4 bindings per set)
     // --------------------------------------------------
     
-    const VulkanBuffer* bufferCombinations[3][3] =
+    const VulkanBuffer* bufferCombinations[3][4] =
     {
-        { &bufferA, &bufferB, &renderQueue },
-        { &bufferB, &bufferC, &renderQueue },
-        { &bufferC, &bufferA, &renderQueue }
+        { &bufferA, &bufferB, &renderQueue, &indirectDrawBuffer },
+        { &bufferB, &bufferC, &renderQueue, &indirectDrawBuffer },
+        { &bufferC, &bufferA, &renderQueue, &indirectDrawBuffer }
     };
 
     // --------------------------------------------------
@@ -276,7 +277,7 @@ ComputeShaders::ComputeShaders(
 
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = 9; // 3 bindings x 3 descriptor sets
+    poolSize.descriptorCount = 12; // 4 bindings x 3 descriptor sets
 
     VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -298,9 +299,9 @@ ComputeShaders::ComputeShaders(
     // 3. Create descriptor set layout
     // --------------------------------------------------
     
-    VkDescriptorSetLayoutBinding bindings[3]{};
+    VkDescriptorSetLayoutBinding bindings[4]{};
 
-    for (uint32_t i = 0; i < 3; ++i)
+    for (uint32_t i = 0; i < 4; ++i)
     {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -311,7 +312,7 @@ ComputeShaders::ComputeShaders(
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = 3;
+    layoutInfo.bindingCount = 4;
     layoutInfo.pBindings = bindings;
 
     result = vkCreateDescriptorSetLayout(
@@ -355,14 +356,14 @@ ComputeShaders::ComputeShaders(
     // 5. Update all three descriptor sets
     // --------------------------------------------------
 
-    VkDescriptorBufferInfo bufferInfos[3][3]{};
-    VkWriteDescriptorSet writes[9]{};
+    VkDescriptorBufferInfo bufferInfos[3][4]{};
+    VkWriteDescriptorSet writes[12]{};
 
     uint32_t writeIndex = 0;
 
     for (uint32_t setIndex = 0; setIndex < 3; ++setIndex)
     {
-        for (uint32_t binding = 0; binding < 3; ++binding)
+        for (uint32_t binding = 0; binding < 4; ++binding)
         {
             const VulkanBuffer& buffer =
                 *bufferCombinations[setIndex][binding];
@@ -385,7 +386,7 @@ ComputeShaders::ComputeShaders(
 
     vkUpdateDescriptorSets(
         device,
-        9,
+        12,
         writes,
         0,
         nullptr

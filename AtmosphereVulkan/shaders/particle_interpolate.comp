@@ -1,15 +1,9 @@
-
 #version 450
 
 struct Particle {
-    vec3 position;
-    float temperature;
-
-    vec3 velocity;
-    float internalEnergy;
-
-    uint typeIndex;
-    uint packedAttributes;
+    vec4  posTemp;    // offset  0 (16 bytes): xyz = position, w = temperature
+    vec4  velEnergy;  // offset 16 (16 bytes): xyz = velocity, w = internalEnergy
+    uvec4 meta;       // offset 32 (16 bytes): x = typeIndex, y = packedAttributes, z/w = padding
 };
 
 layout(std430, set = 0, binding = 0) readonly buffer InputA {
@@ -24,20 +18,26 @@ layout(std430, set = 0, binding = 2) writeonly buffer Output {
     Particle renderParticles[];
 };
 
+layout(std430, set = 0, binding = 3) coherent buffer IndirectDraw {
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+} indirectDraw;
+
 layout(push_constant) uniform ComputePushConstants {
+    vec4 frustumPlanes[6];
     float alpha;
     uint particleCount;
 } pc;
 
 layout(local_size_x = 64) in;
 
-
 uint interpolatePackedAttributes(
     uint attributesA,
     uint attributesB,
     float alpha)
 {
-    // Extract the four 8-bit attributes.
     float humidityA = float(attributesA & 0xFFu);
     float humidityB = float(attributesB & 0xFFu);
 
@@ -50,13 +50,10 @@ uint interpolatePackedAttributes(
     uint phaseA = (attributesA >> 24u) & 0xFFu;
     uint phaseB = (attributesB >> 24u) & 0xFFu;
 
-    // Interpolate continuous attributes.
     uint humidity = uint(round(mix(humidityA, humidityB, alpha)));
-    uint cloud = uint(round(mix(cloudA, cloudB, alpha)));
-    uint latent = uint(round(mix(latentA, latentB, alpha)));
-
-    // Phase flags are categorical, so choose the nearest frame.
-    uint phase = (alpha < 0.5) ? phaseA : phaseB;
+    uint cloud    = uint(round(mix(cloudA, cloudB, alpha)));
+    uint latent   = uint(round(mix(latentA, latentB, alpha)));
+    uint phase    = (alpha < 0.5) ? phaseA : phaseB;
 
     return humidity
         | (cloud << 8u)
@@ -64,43 +61,38 @@ uint interpolatePackedAttributes(
         | (phase << 24u);
 }
 
-
-/**
- * @brief Interpolates one particle per invocation between two simulation frames.
- */
 void main()
 {
     uint i = gl_GlobalInvocationID.x;
-
     if (i >= pc.particleCount)
         return;
 
     Particle a = particlesA[i];
     Particle b = particlesB[i];
 
-    Particle result;
-
     float alpha = clamp(pc.alpha, 0.0, 1.0);
+    vec3 pos = mix(a.posTemp.xyz, b.posTemp.xyz, alpha);
 
-    result.position = mix(a.position, b.position, alpha);
-    result.temperature = mix(a.temperature, b.temperature, alpha);
-    result.velocity = mix(a.velocity, b.velocity, alpha);
+    
+    for (int p = 0; p < 6; ++p)
+    {
+        float dist = dot(pc.frustumPlanes[p].xyz, pos) + pc.frustumPlanes[p].w;
+        if (dist < 0.0)
+            return;
+    }
+    
 
-    result.internalEnergy = mix(
-        a.internalEnergy,
-        b.internalEnergy,
-        alpha
-    );
+    Particle result;
+    result.posTemp   = vec4(pos, mix(a.posTemp.w, b.posTemp.w, alpha));
+    result.velEnergy = mix(a.velEnergy, b.velEnergy, alpha);
 
-    result.typeIndex = (alpha < 0.5)
-        ? a.typeIndex
-        : b.typeIndex;
+    uint typeIndex = (alpha < 0.5) ? a.meta.x : b.meta.x;
+    uint packedAttributes = interpolatePackedAttributes(a.meta.y, b.meta.y, alpha);
+    result.meta = uvec4(typeIndex, packedAttributes, 0u, 0u);
 
-    result.packedAttributes = interpolatePackedAttributes(
-        a.packedAttributes,
-        b.packedAttributes,
-        alpha
-    );
-
-    renderParticles[i] = result;
+    uint outIndex = atomicAdd(indirectDraw.vertexCount, 1u);
+    if (outIndex < pc.particleCount)
+    {
+        renderParticles[outIndex] = result;
+    }
 }

@@ -4,16 +4,18 @@
 #include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include <array>
 
 class VulkanBuffer;
 
 struct ComputePushConstants
 {
-    float alpha;
-    uint32_t particleCount;
+    std::array<std::array<float, 4>, 6> frustumPlanes; // 96 bytes (offset 0)
+    float alpha;                                       //  4 bytes (offset 96)
+    uint32_t particleCount;                            //  4 bytes (offset 100)
 };
 
-static_assert(sizeof(ComputePushConstants) == 8);
+static_assert(sizeof(ComputePushConstants) == 104);
 
 class ComputeShaders
 {
@@ -43,7 +45,7 @@ public:
         const std::vector<const VulkanBuffer*>& buffers,
         const std::string& spvFileName
     );
-
+    /*
     // New interpolation constructor
     ComputeShaders(
         VkDevice device,
@@ -51,6 +53,17 @@ public:
         const VulkanBuffer& bufferB,
         const VulkanBuffer& bufferC,
         const VulkanBuffer& renderQueue,
+        const std::string& spvFileName
+    );
+    */
+    // New interpolation constructor that also takes an indirect draw buffer
+    ComputeShaders(
+        VkDevice device,
+        const VulkanBuffer& bufferA,
+        const VulkanBuffer& bufferB,
+        const VulkanBuffer& bufferC,
+        const VulkanBuffer& renderQueue,
+        const VulkanBuffer& indirectDrawBuffer,
         const std::string& spvFileName
     );
 

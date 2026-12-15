@@ -9,6 +9,7 @@ class Camera
 {
 public:
 	using Mat4 = std::array<std::array<float, 4>, 4>;
+	using FrustumPlanes = std::array<std::array<float, 4>, 6>;
 
 	Camera(uint32_t surfaceWidth, uint32_t surfaceHeight);
 
@@ -48,6 +49,7 @@ public:
 
 	void updateAspectRatio(uint32_t width, uint32_t height);
 
+	FrustumPlanes getFrustumPlanes() const;
 private:
 	float fovDegrees;
 	float fovRadians;

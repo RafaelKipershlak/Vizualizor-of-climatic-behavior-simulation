@@ -1806,6 +1806,8 @@ static bool acquireNextSwapchainImage(
     // link the current image to the current frame
     frameSync.setImagesInFlight(imageIndex, currentFrame);
 
+    vkResetFences(device, 1, &currentFence);
+
     return true;
 }
 
@@ -1893,7 +1895,9 @@ static void recordAndSubmitFrame(
     UIManager& ui,
     int currentFrame,
     uint32_t imageIndex,
-    VkFence currentFence)
+    VkFence currentFence,
+    VulkanBuffer & indirectDrawBuffer,
+    const Camera::FrustumPlanes& frustumPlanes)
 {
     //==========================================================
     // Check the Index
@@ -1936,6 +1940,33 @@ static void recordAndSubmitFrame(
 
     renderingInfo.pDepthAttachment = &depthAttachment;
 
+    if (const auto* prevCmd = static_cast<const VkDrawIndirectCommand*>(indirectDrawBuffer.getMappedPtr()))
+{
+    static uint32_t frameLogCounter = 0;
+    if ((frameLogCounter++ % 60) == 0)
+    {
+        std::cout << "Indirect cmd = { v:" << prevCmd->vertexCount
+          << ", i:" << prevCmd->instanceCount
+          << ", fv:" << prevCmd->firstVertex
+          << ", fi:" << prevCmd->firstInstance
+          << " } / " << particleCount << '\n';
+    }
+}
+
+    // Reset the indirect draw command on the CPU before recording this frame.
+    // The compute shader atomically increments vertexCount for each particle
+    // that passes frustum culling, and vkCmdDrawIndirect reads the final count.
+    // Safe to write directly here because acquireNextSwapchainImage() already
+    // waited on the frame fence (with MAX_FRAMES_IN_FLIGHT == 1). If
+    // MAX_FRAMES_IN_FLIGHT is increased later, use one indirect buffer per frame
+    // or reset it on the GPU via vkCmdUpdateBuffer.
+    VkDrawIndirectCommand resetCmd{};
+    resetCmd.vertexCount   = 0;     // Populated by compute shader atomicAdd
+    resetCmd.instanceCount = 1;     // Draw one instance of the visible particle buffer
+    resetCmd.firstVertex   = 0;     // Start at index 0 of renderQueue
+    resetCmd.firstInstance = 0;
+    indirectDrawBuffer.copyTo(&resetCmd, sizeof(VkDrawIndirectCommand));
+
     // render the image
     if (!vkSetup->StartRecording(currentFrame))
         throw std::runtime_error("Failed to start frame command buffer recording!");
@@ -1970,9 +2001,11 @@ static void recordAndSubmitFrame(
         uint32_t groupX = particleCount / 64 + (particleCount % 64 != 0);
 
         ComputePushConstants computeConstants{};
+        computeConstants.frustumPlanes = frustumPlanes;
         computeConstants.alpha = alpha;
         computeConstants.particleCount = particleCount;
 
+        
         // Select the interpolation descriptor set according to activePairIndex.
         particleInterpolationCompute.recordDispatch(
             commandBuffer,
@@ -1981,6 +2014,18 @@ static void recordAndSubmitFrame(
             groupX
         );
 
+       
+        // Compute atomicAdd writes must finish before vkCmdDrawIndirect reads vertexCount
+        Sync::bufferBarrier(
+            commandBuffer,
+            indirectDrawBuffer.getBuffer(),
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+            0,
+            sizeof(VkDrawIndirectCommand)
+        );
         // Compute writes must be visible to vertex input reads.
         Sync::bufferBarrier(
             commandBuffer,
@@ -2119,15 +2164,17 @@ static void recordAndSubmitFrame(
             &particleBufferHandle,
             &particleOffset
         );
-
-        vkCmdDraw(
+        
+        vkCmdDrawIndirect(
             commandBuffer,
-            particleCount, // Number of particles
-            1,                 // 1 instance
-            0,                 // First vertex
-            0                  // First instance
+            indirectDrawBuffer.getBuffer(),
+            0, // offset
+            1, // drawCount
+            sizeof(VkDrawIndirectCommand)
         );
-
+        
+        
+        
         ui.render(commandBuffer);
 
         // End rendering
@@ -2587,7 +2634,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         MemoryType::GpuOnly
     );
 
-    // Particle data prepared for rendering (Interpolated output)
+
     VulkanBuffer renderQueue(
         device,
         physicalDevice,
@@ -2597,15 +2644,15 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         MemoryType::GpuOnly
     );
-
     // Parameters for indirect drawing
     VulkanBuffer indirectDrawBuffer(
         device,
         physicalDevice,
         sizeof(VkDrawIndirectCommand),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
-        MemoryType::GpuOnly
+        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        MemoryType::CpuToGpu
     );
 
     std::vector<const VulkanBuffer*> particleBuffers = {
@@ -2627,6 +2674,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         bufferB,
         bufferC,
         renderQueue,
+        indirectDrawBuffer,
         "shaders/particle_interpolate.comp.spv"
     );
 
@@ -2859,7 +2907,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     while (!glfwWindowShouldClose(window))
     {
         glfwPollEvents();
-
+        //std::cout << "sizeof(Particle) = " << sizeof(Particle) << '\n';
         updatePlaybackAndUI(lastTime, fps, uiState, ui, camera, extend, frameManager);
 
         if (uiState.requestSeek)
@@ -3206,7 +3254,9 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             ui,
             currentFrame,
             imageIndex,
-            currentFence
+            currentFence,
+            indirectDrawBuffer,
+            camera.getFrustumPlanes()
         );
 
         if (presentFrame(vkSetup, swapchain, frameSync, currentFrame, imageIndex, framebufferResized))
@@ -3225,6 +3275,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 framebufferResized
             );
         }
+        
         currentFrame = (currentFrame + 1) % MAX_FRAMES_IN_FLIGHT;
     }
 
