@@ -8,6 +8,11 @@ layout(location = 3) in uint inPackedAttributes;
 
 layout(location = 0) out float fragTemp;
 layout(location = 1) out float fragSpeed;
+layout(location = 2) flat out uint fragColorMapMode;
+layout(location = 3) flat out float fragMinValue;
+layout(location = 4) flat out float fragMaxValue;   
+layout(location = 5) out float fragHumidity;
+layout(location = 6) out float fragLatentHeat;
 
 layout(set = 0, binding = 0) uniform CameraData
 {
@@ -18,6 +23,9 @@ layout(set = 0, binding = 0) uniform CameraData
 layout(push_constant) uniform ParticlePushConstants
 {
     float renderScale;
+    uint colorMapMode;
+    float minValue;
+    float maxValue;
 } pc;
 
 void main()
@@ -32,4 +40,9 @@ void main()
 
     fragTemp = inTemperature;
     fragSpeed = length(inVelocity);
+    fragHumidity = float(inPackedAttributes & 0xFFu) / 255.0;
+    fragLatentHeat = float((inPackedAttributes >> 16u) & 0xFFu) / 255.0;
+    fragColorMapMode = pc.colorMapMode;
+    fragMinValue = pc.minValue;
+    fragMaxValue = pc.maxValue;
 }

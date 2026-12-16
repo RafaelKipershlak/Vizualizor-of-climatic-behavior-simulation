@@ -3,15 +3,20 @@
 // 1. Inputs: received from particle.vert (location numbers must match!)
 layout(location = 0) in float fragTemp;
 layout(location = 1) in float fragSpeed;
+layout(location = 2) flat in uint fragColorMapMode;
+layout(location = 3) flat in float fragMinValue;
+layout(location = 4) flat in float fragMaxValue;
+layout(location = 5) in float fragHumidity;
+layout(location = 6) in float fragLatentHeat;
 
 // 2. Output: final RGBA pixel color written to the window
 layout(location = 0) out vec4 outColor;
 
 // 3. Helper function: maps temperature (-60°C to +60°C) to a scientific color scale
-vec3 temperatureToColor(float temp)
+vec3 scalarToColor(float value)
 {
-   // Dimensionless temperature range (cold ~0.2, hot ~4.0+)
-    float t = clamp((temp - 0.2) / (4.0 - 0.2), 0.0, 1.0);
+    float range = max(fragMaxValue - fragMinValue, 0.000001);
+    float t = clamp((value - fragMinValue) / range, 0.0, 1.0);
 
     vec3 cold = vec3(0.1, 0.3, 1.0); // Deep blue
     vec3 cool = vec3(0.0, 0.9, 0.9); // Cyan
@@ -43,7 +48,23 @@ void main()
     // Smoothly fade opacity near the rim so particles look like soft glowing dots
     float softEdge = 1.0 - smoothstep(0.25, 0.5, distFromCenter);
 
-    vec3 color  = temperatureToColor(fragTemp);
+    float value = fragTemp;
+
+    if (fragColorMapMode == 1u)
+    {
+        value = fragSpeed;
+    }
+    else if (fragColorMapMode == 2u)
+    {
+        value = fragHumidity;
+    }
+    else if (fragColorMapMode == 3u)
+    {
+        value = fragLatentHeat;
+    }
+
+    vec3 color = scalarToColor(value);
+
     float alpha = softEdge * 0.75;
 
     outColor = vec4(color, alpha);

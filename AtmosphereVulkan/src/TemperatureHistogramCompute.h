@@ -8,15 +8,6 @@
 
 #include "VulkanBuffer.h"
 
-struct TemperatureRangeResult
-{
-    float minTemperature;
-    float maxTemperature;
-    uint32_t validCount;
-    uint32_t padding;
-};
-
-static_assert(sizeof(TemperatureRangeResult) == 16);
 
 struct TemperatureAnalyticsResult
 {
@@ -30,15 +21,14 @@ struct TemperatureAnalyticsResult
 
 static_assert(sizeof(TemperatureAnalyticsResult) == 272);
 
-struct TemperatureRangePushConstants
+struct TemperatureHistogramPushConstants
 {
     uint32_t particleCount;
+    float minTemperature;
+    float maxTemperature;
 };
 
-struct TemperatureFinalizePushConstants
-{
-    uint32_t workgroupCount;
-};
+static_assert(sizeof(TemperatureHistogramPushConstants) == 12);
 
 class TemperatureHistogramCompute
 {
@@ -49,31 +39,22 @@ private:
     uint32_t workgroupCount = 0;
 
     // GPU buffers
-    std::unique_ptr<VulkanBuffer> partialRangeBuffer;
-    std::unique_ptr<VulkanBuffer> finalRangeBuffer;
+    
     std::unique_ptr<VulkanBuffer> histogramBuffer;
     std::unique_ptr<VulkanBuffer> readbackBuffer;
 
     // Compute pipelines
-    VkPipeline rangePipeline{ VK_NULL_HANDLE };
-    VkPipeline finalizePipeline{ VK_NULL_HANDLE };
     VkPipeline histogramPipeline{ VK_NULL_HANDLE };
 
     // Pipeline layouts
-    VkPipelineLayout rangePipelineLayout{ VK_NULL_HANDLE };
-    VkPipelineLayout finalizePipelineLayout{ VK_NULL_HANDLE };
     VkPipelineLayout histogramPipelineLayout{ VK_NULL_HANDLE };
 
     // Descriptor set layouts
-    VkDescriptorSetLayout rangeDescriptorLayout{ VK_NULL_HANDLE };
-    VkDescriptorSetLayout finalizeDescriptorLayout{ VK_NULL_HANDLE };
     VkDescriptorSetLayout histogramDescriptorLayout{ VK_NULL_HANDLE };
 
     // Descriptor pool and sets
     VkDescriptorPool descriptorPool{ VK_NULL_HANDLE };
 
-    VkDescriptorSet rangeDescriptorSet{ VK_NULL_HANDLE };
-    VkDescriptorSet finalizeDescriptorSet{ VK_NULL_HANDLE };
     VkDescriptorSet histogramDescriptorSet{ VK_NULL_HANDLE };
 
     bool createDescriptorLayouts();
@@ -88,11 +69,7 @@ private:
         VkPipeline& pipeline
     );
 
-    bool createPipelines(
-        const std::string& rangeShader,
-        const std::string& finalizeShader,
-        const std::string& histogramShader
-    );
+    bool createPipelines(const std::string& histogramShader);
 
     void cleanupVulkanResources();
 
@@ -102,8 +79,6 @@ public:
         VkPhysicalDevice physicalDevice,
         const VulkanBuffer& renderQueue,
         uint32_t particleCount,
-        const std::string& rangeShader,
-        const std::string& finalizeShader,
         const std::string& histogramShader
     );
 
@@ -117,8 +92,8 @@ public:
         const TemperatureHistogramCompute&
         ) = delete;
 
-    // Records all three compute stages.
-    bool recordDispatch(VkCommandBuffer commandBuffer);
+    // Records the temperature histogram compute dispatch.
+    bool recordDispatch(VkCommandBuffer commandBuffer, float minTemperature, float maxTemperature);
 
     // Copies GPU results into the CPU-readable buffer.
     bool recordReadback(VkCommandBuffer commandBuffer);

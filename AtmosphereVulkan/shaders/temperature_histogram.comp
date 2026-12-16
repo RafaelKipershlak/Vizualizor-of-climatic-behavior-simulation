@@ -12,27 +12,22 @@ struct Particle {
     uint packedAttributes;
 };
 
-struct RangeResult {
-    float minTemperature;
-    float maxTemperature;
-    uint validCount;
-    uint padding;
-};
-
 layout(std430, set = 0, binding = 0) readonly buffer ParticleBuffer {
     Particle particles[];
 };
 
-layout(std430, set = 0, binding = 1) readonly buffer RangeBuffer {
-    RangeResult range;
-};
-
-layout(std430, set = 0, binding = 2) buffer HistogramBuffer {
+layout(std430, set = 0, binding = 1) buffer HistogramBuffer {
+    float minTemperature;
+    float maxTemperature;
+    uint validCount;
+    uint padding;
     uint bins[64];
 };
 
 layout(push_constant) uniform PushConstants {
     uint particleCount;
+    float minTemperature;
+    float maxTemperature;
 } pc;
 
 layout(local_size_x = 256) in;
@@ -44,31 +39,33 @@ void main()
     if (index >= pc.particleCount)
         return;
 
-    if (range.validCount == 0)
-        return;
+    if (index == 0)
+    {
+        minTemperature = pc.minTemperature;
+        maxTemperature = pc.maxTemperature;
+        padding = 0;
+    }
 
     float temperature = particles[index].temperature;
 
     if (isnan(temperature) || isinf(temperature))
         return;
 
-    float minTemp = range.minTemperature;
-    float maxTemp = range.maxTemperature;
+    float range = max(
+        pc.maxTemperature - pc.minTemperature,
+        0.000001
+    );
 
-    uint binIndex = 32;
+    float normalized =
+        (temperature - pc.minTemperature) / range;
 
-    if (maxTemp > minTemp)
-    {
-        float normalized =
-            (temperature - minTemp) / (maxTemp - minTemp);
+    normalized = clamp(normalized, 0.0, 1.0);
 
-        normalized = clamp(normalized, 0.0, 1.0);
-
-        binIndex = min(
-            uint(normalized * 64.0),
-            63u
-        );
-    }
+    uint binIndex = min(
+        uint(normalized * 64.0),
+        63u
+    );
 
     atomicAdd(bins[binIndex], 1u);
+    atomicAdd(validCount, 1u);
 }

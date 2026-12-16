@@ -13,6 +13,12 @@ enum class NavigationTool
     Orbit
 };
 
+struct ColorMappingRange
+{
+    float minValue;
+    float maxValue;
+};
+
 struct UIState
 {
     // Panel 0: Header Bar
@@ -25,6 +31,12 @@ struct UIState
     float    particleSize    = 2.5f;
     float    opacity         = 0.75f;
     int      colorMapMode    = 0; // 0 = Temp, 1 = WindSpeed, 2 = Humidity, 3 = LatentHeat
+
+    // Fixed default ranges for particle color mapping
+    ColorMappingRange temperatureColorRange{ 0.0f, 5.0f };
+    ColorMappingRange windSpeedColorRange{ 0.0f, 5.0f };
+    ColorMappingRange humidityColorRange{ 0.0f, 1.0f };
+    ColorMappingRange latentHeatColorRange{ 0.0f, 1.0f };
 
     // Panel 3: Viewport Navigation
     NavigationTool activeNavigationTool = NavigationTool::Orbit;
@@ -69,6 +81,17 @@ struct UIState
     uint32_t temperatureSnapshotFirstFrame = 0;
     uint32_t temperatureSnapshotSecondFrame = 0;
     float temperatureSnapshotAlpha = 0.0f;
+
+    // wind Histogram Results
+    bool hasWindHistogram = false;
+    bool windHistogramIsStale = false;
+
+    std::array<uint32_t, 64> windHistogramBins{};
+
+    double windSnapshotTime = 0.0;
+    uint32_t windSnapshotFirstFrame = 0;
+    uint32_t windSnapshotSecondFrame = 0;
+    float windSnapshotAlpha = 0.0f;
 
     // Panel 5: Bottom Spatio-Temporal Timeline & Playback
     std::string simTimestamp  = "2025-05-20 12:00:00 UTC";

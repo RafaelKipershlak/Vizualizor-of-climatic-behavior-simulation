@@ -1,0 +1,77 @@
+
+#version 450
+
+struct Particle {
+    vec3 position;
+    float temperature;
+
+    vec3 velocity;
+    float internalEnergy;
+
+    uint typeIndex;
+    uint packedAttributes;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ParticleBuffer {
+    Particle particles[];
+};
+
+layout(std430, set = 0, binding = 1) buffer HistogramBuffer {
+    float minHumidity;
+    float maxHumidity;
+    uint validCount;
+    uint padding;
+    uint bins[64];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint particleCount;
+    float minHumidity;
+    float maxHumidity;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+
+    if (index >= pc.particleCount)
+        return;
+
+    if (index == 0)
+    {
+        minHumidity = pc.minHumidity;
+        maxHumidity = pc.maxHumidity;
+        padding = 0;
+    }
+
+    // Extract the lowest byte containing normalized humidity.
+    uint humidityByte =
+        particles[index].packedAttributes & 0xFFu;
+
+    // Reconstruct humidity in the original 0.0–0.1 range.
+    float humidity =
+        (float(humidityByte) / 255.0) * 0.1;
+
+    if (isnan(humidity) || isinf(humidity))
+        return;
+
+    float range = max(
+        pc.maxHumidity - pc.minHumidity,
+        0.000001
+    );
+
+    float normalized =
+        (humidity - pc.minHumidity) / range;
+
+    normalized = clamp(normalized, 0.0, 1.0);
+
+    uint binIndex = min(
+        uint(normalized * 64.0),
+        63u
+    );
+
+    atomicAdd(bins[binIndex], 1u);
+    atomicAdd(validCount, 1u);
+}
