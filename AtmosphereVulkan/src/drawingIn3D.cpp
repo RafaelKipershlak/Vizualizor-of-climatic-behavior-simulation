@@ -39,6 +39,7 @@
 #include <limits>
 #include "TemperatureHistogramCompute.h"
 #include "WindSpeedHistogramCompute.h"
+#include "HumidityHistogramCompute.h"
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -2379,6 +2380,16 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
     bool windSpeedSnapshotIsStale = false;
 
+    HumidityAnalyticsResult humiditySnapshot{};
+    bool hasHumiditySnapshot = false;
+
+    double humiditySnapshotSimulationTime = 0.0;
+    uint32_t humiditySnapshotFirstFrame = 0;
+    uint32_t humiditySnapshotSecondFrame = 0;
+    float humiditySnapshotAlpha = 0.0f;
+
+    bool humiditySnapshotIsStale = false;
+
     // 1. Create surface
     VulkanSurface surface(vkSetup->getInstance(), window, physicalDevice, vkSetup->getGraphicsFamily());
 
@@ -2745,6 +2756,14 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         renderQueue,
         particleCount,
         "shaders/wind_speed_histogram.comp.spv"
+    );
+
+    HumidityHistogramCompute humidityHistogramCompute(
+        device,
+        physicalDevice,
+        renderQueue,
+        particleCount,
+        "shaders/HumidityHistogram.comp.spv"
     );
 
     // Initial upload of Frame A using slot 0.
@@ -3127,6 +3146,150 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 }
             }
         }
+
+
+        if (uiState.requestHumidityHistogram)
+        {
+            // Consume the request, even if analytics cannot run.
+            uiState.requestHumidityHistogram = false;
+
+            // Analytics must only run while paused.
+            if (!uiState.isPlaying && lastRenderedMetadata.valid)
+            {
+                bool analyticsOk = false;
+
+                if (vkSetup->StartAnalyticsRecording())
+                {
+                    VkCommandBuffer analyticsCmd =
+                        vkSetup->getAnalyticsCommandBuffer();
+
+                    const VkDeviceSize particleBufferSize =
+                        static_cast<VkDeviceSize>(particleCount) *
+                        sizeof(Particle);
+
+                    // Make the previous interpolation output available to analytics.
+                    Sync::bufferBarrier(
+                        analyticsCmd,
+                        renderQueue.getBuffer(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT,
+                        0,
+                        particleBufferSize
+                    );
+
+                    // Humidity q is reconstructed in the range 0.0–0.1.
+                    bool recordingOk =
+                        humidityHistogramCompute.recordDispatch(
+                            analyticsCmd,
+                            uiState.humidityColorRange.minValue,
+                            uiState.humidityColorRange.maxValue
+                        );
+
+                    if (recordingOk)
+                    {
+                        // Ensure analytics has finished reading renderQueue
+                        // before a later interpolation writes to it.
+                        Sync::bufferBarrier(
+                            analyticsCmd,
+                            renderQueue.getBuffer(),
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_WRITE_BIT,
+                            0,
+                            particleBufferSize
+                        );
+
+                        recordingOk =
+                            humidityHistogramCompute.recordReadback(analyticsCmd);
+                    }
+
+                    // End recording even if a recording operation failed.
+                    bool stoppedOk = vkSetup->StopAnalyticsRecording();
+
+                    if (recordingOk &&
+                        stoppedOk &&
+                        vkSetup->submitAnalyticsCommandBuffer() &&
+                        vkSetup->waitForAnalyticsCompletion())
+                    {
+                        HumidityAnalyticsResult newResult{};
+
+                        bool resultsRead =
+                            humidityHistogramCompute.getResults(newResult);
+
+                        std::cerr << "[Humidity] getResults = "
+                            << resultsRead << '\n';
+
+                        if (resultsRead)
+                        {
+                            uint64_t totalParticlesInBins = 0;
+
+                            for (uint32_t count : newResult.bins)
+                            {
+                                totalParticlesInBins += count;
+                            }
+
+                            std::cerr << "[Humidity] Total histogram bin count = "
+                                << totalParticlesInBins << '\n';
+
+                            // Keep the complete humidity analytics snapshot.
+                            humiditySnapshot = newResult;
+                            hasHumiditySnapshot = true;
+                            humiditySnapshotIsStale = false;
+
+                            // Store snapshot metadata.
+                            humiditySnapshotSimulationTime =
+                                lastRenderedMetadata.simulationTime;
+
+                            humiditySnapshotFirstFrame =
+                                lastRenderedMetadata.firstFrameIndex;
+
+                            humiditySnapshotSecondFrame =
+                                lastRenderedMetadata.secondFrameIndex;
+
+                            humiditySnapshotAlpha =
+                                lastRenderedMetadata.alpha;
+
+                            // Transfer results to the UI.
+                            uiState.hasHumidityHistogram = true;
+                            uiState.humidityHistogramIsStale = false;
+
+                            uiState.humidityMin = newResult.minHumidity;
+                            uiState.humidityMax = newResult.maxHumidity;
+                            uiState.humidityValidCount = newResult.validCount;
+
+                            for (size_t i = 0; i < 64; ++i)
+                            {
+                                uiState.humidityHistogramBins[i] =
+                                    newResult.bins[i];
+                            }
+
+                            uiState.humiditySnapshotTime =
+                                humiditySnapshotSimulationTime;
+
+                            uiState.humiditySnapshotFirstFrame =
+                                humiditySnapshotFirstFrame;
+
+                            uiState.humiditySnapshotSecondFrame =
+                                humiditySnapshotSecondFrame;
+
+                            uiState.humiditySnapshotAlpha =
+                                humiditySnapshotAlpha;
+
+                            analyticsOk = true;
+                        }
+                    }
+                }
+
+                if (!analyticsOk)
+                {
+                    std::cerr << "Humidity histogram generation failed.\n";
+                }
+            }
+        }
+
 
         // Check whether the active frame pair has finished.
         
@@ -3525,6 +3688,38 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 uiState.windHistogramIsStale = true;
             }
         }
+
+
+        if (hasHumiditySnapshot)
+        {
+            constexpr double timeEpsilon = 1e-9;
+            constexpr float alphaEpsilon = 1e-6f;
+
+            const bool timeChanged =
+                std::abs(
+                    lastRenderedMetadata.simulationTime -
+                    humiditySnapshotSimulationTime
+                ) > timeEpsilon;
+
+            const bool framesChanged =
+                lastRenderedMetadata.firstFrameIndex !=
+                humiditySnapshotFirstFrame ||
+                lastRenderedMetadata.secondFrameIndex !=
+                humiditySnapshotSecondFrame;
+
+            const bool alphaChanged =
+                std::abs(
+                    lastRenderedMetadata.alpha -
+                    humiditySnapshotAlpha
+                ) > alphaEpsilon;
+
+            if (timeChanged || framesChanged || alphaChanged)
+            {
+                humiditySnapshotIsStale = true;
+                uiState.humidityHistogramIsStale = true;
+            }
+        }
+
 
         if (presentFrame(vkSetup, swapchain, frameSync, currentFrame, imageIndex, framebufferResized))
         {

@@ -93,6 +93,23 @@ struct UIState
     uint32_t windSnapshotSecondFrame = 0;
     float windSnapshotAlpha = 0.0f;
 
+    // Humidity Histogram Results
+    bool hasHumidityHistogram = false;
+    bool humidityHistogramIsStale = false;
+
+    float humidityMin = 0.0f;
+    float humidityMax = 0.0f;
+
+    uint32_t humidityValidCount = 0;
+
+    std::array<uint32_t, 64> humidityHistogramBins{};
+
+    // Snapshot metadata
+    double humiditySnapshotTime = 0.0;
+    uint32_t humiditySnapshotFirstFrame = 0;
+    uint32_t humiditySnapshotSecondFrame = 0;
+    float humiditySnapshotAlpha = 0.0f;
+
     // Panel 5: Bottom Spatio-Temporal Timeline & Playback
     std::string simTimestamp  = "2025-05-20 12:00:00 UTC";
     bool        isPlaying     = false;

@@ -1444,18 +1444,258 @@ void UIManager::drawInfoPanel(
 
 
     // Humidity Distribution
-    ImGui::BeginChild("HumidityChart", chartSize, true);
+    ImGui::BeginChild("HumidityChart", windChartSize, true);
+
     ImGui::Text("Humidity");
-    ImGui::TextDisabled("Distribution (g/kg)");
+    ImGui::TextDisabled("Distribution");
     ImGui::Separator();
+
+    // Generate button is available only while paused.
+    ImGui::BeginDisabled(state.isPlaying);
+
     if (ImGui::Button("Generate##Humidity"))
         state.requestHumidityHistogram = true;
+
+    ImGui::EndDisabled();
+
+    if (state.isPlaying)
+        ImGui::TextDisabled("Pause simulation to generate");
+
+    if (state.hasHumidityHistogram)
+    {
+        ImGui::Spacing();
+
+        if (state.humidityHistogramIsStale)
+        {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.65f, 0.2f, 1.0f),
+                "Snapshot outdated"
+            );
+        }
+        else
+        {
+            ImGui::TextColored(
+                ImVec4(0.3f, 0.85f, 0.4f, 1.0f),
+                "Current snapshot"
+            );
+        }
+
+        ImGui::Text(
+            "Range: %.4f - %.4f",
+            state.humidityColorRange.minValue,
+            state.humidityColorRange.maxValue
+        );
+
+        ImGui::Text(
+            "Valid particles: %u",
+            state.humidityValidCount
+        );
+
+        // Reserve space for the histogram.
+        const float chartHeight = 65.0f;
+        const ImVec2 chartOrigin = ImGui::GetCursorScreenPos();
+        const float availableWidth = ImGui::GetContentRegionAvail().x;
+
+        ImGui::InvisibleButton(
+            "HumidityHistogramArea",
+            ImVec2(availableWidth, chartHeight)
+        );
+
+        const bool histogramHovered = ImGui::IsItemHovered();
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+        const float maxBarHeight = chartHeight - 3.0f;
+        const float barWidth = availableWidth / 64.0f;
+
+        uint32_t maxBinCount = 0;
+
+        for (uint32_t count : state.humidityHistogramBins)
+            maxBinCount = std::max(maxBinCount, count);
+
+        const float minHumidity = state.humidityColorRange.minValue;
+        const float maxHumidity = state.humidityColorRange.maxValue;
+        const float humidityRange = maxHumidity - minHumidity;
+
+        if (maxBinCount > 0)
+        {
+            for (uint32_t i = 0; i < 64; ++i)
+            {
+                const float normalizedHeight =
+                    static_cast<float>(state.humidityHistogramBins[i]) /
+                    static_cast<float>(maxBinCount);
+
+                const float barHeight =
+                    normalizedHeight * maxBarHeight;
+
+                const ImVec2 barMin(
+                    chartOrigin.x + i * barWidth,
+                    chartOrigin.y + chartHeight - barHeight
+                );
+
+                const ImVec2 barMax(
+                    chartOrigin.x + (i + 1) * barWidth - 1.0f,
+                    chartOrigin.y + chartHeight
+                );
+
+                // Humidity gradient: dark blue to cyan.
+                // Same four-color gradient used by particle.frag.
+                const ImU32 humidityColors[4] = {
+                    makeU32(26,  77,  255, 255, useLinearColors),
+                    makeU32(0,   230, 230, 255, useLinearColors),
+                    makeU32(255, 230, 26,  255, useLinearColors),
+                    makeU32(255, 51,  26,  255, useLinearColors)
+                };
+
+                const float t = static_cast<float>(i) / 63.0f;
+
+                int colorSegment = 0;
+                float colorAlpha = 0.0f;
+
+                if (t < 0.33f)
+                {
+                    colorSegment = 0;
+                    colorAlpha = t / 0.33f;
+                }
+                else if (t < 0.66f)
+                {
+                    colorSegment = 1;
+                    colorAlpha = (t - 0.33f) / 0.33f;
+                }
+                else
+                {
+                    colorSegment = 2;
+                    colorAlpha = (t - 0.66f) / 0.34f;
+                }
+
+                const ImVec4 colorA =
+                    ImGui::ColorConvertU32ToFloat4(
+                        humidityColors[colorSegment]
+                    );
+
+                const ImVec4 colorB =
+                    ImGui::ColorConvertU32ToFloat4(
+                        humidityColors[colorSegment + 1]
+                    );
+
+                const ImVec4 interpolatedColor(
+                    colorA.x + (colorB.x - colorA.x) * colorAlpha,
+                    colorA.y + (colorB.y - colorA.y) * colorAlpha,
+                    colorA.z + (colorB.z - colorA.z) * colorAlpha,
+                    1.0f
+                );
+
+                const ImU32 color =
+                    ImGui::ColorConvertFloat4ToU32(interpolatedColor);
+
+                const bool barHovered =
+                    histogramHovered &&
+                    ImGui::IsMouseHoveringRect(barMin, barMax);
+
+                drawList->AddRectFilled(
+                    barMin,
+                    barMax,
+                    color
+                );
+
+                if (barHovered)
+                {
+                    drawList->AddRect(
+                        barMin,
+                        barMax,
+                        IM_COL32(255, 255, 255, 255),
+                        0.0f,
+                        0,
+                        2.0f
+                    );
+
+                    const float binWidth =
+                        humidityRange / 64.0f;
+
+                    const float binMin =
+                        minHumidity + static_cast<float>(i) * binWidth;
+
+                    const float binMax = binMin + binWidth;
+
+                    ImGui::BeginTooltip();
+
+                    ImGui::Text("Bin: %u / 63", i);
+
+                    ImGui::Text(
+                        "Humidity: %.5f - %.5f",
+                        binMin,
+                        binMax
+                    );
+
+                    ImGui::Text(
+                        "Particles: %u",
+                        state.humidityHistogramBins[i]
+                    );
+
+                    ImGui::EndTooltip();
+                }
+            }
+        }
+
+        // Minimum and maximum scale labels.
+        char minLabel[32];
+        char maxLabel[32];
+
+        snprintf(minLabel, sizeof(minLabel), "%.3f", minHumidity);
+        snprintf(maxLabel, sizeof(maxLabel), "%.3f", maxHumidity);
+
+        const ImU32 labelColor =
+            IM_COL32(150, 165, 190, 255);
+
+        drawList->AddText(
+            ImVec2(chartOrigin.x, chartOrigin.y + chartHeight + 2.0f),
+            labelColor,
+            minLabel
+        );
+
+        const float maxLabelWidth =
+            ImGui::CalcTextSize(maxLabel).x;
+
+        drawList->AddText(
+            ImVec2(
+                chartOrigin.x + availableWidth - maxLabelWidth,
+                chartOrigin.y + chartHeight + 2.0f
+            ),
+            labelColor,
+            maxLabel
+        );
+
+        ImGui::Dummy(ImVec2(availableWidth, 17.0f));
+    }
+    else
+    {
+        ImGui::Spacing();
+        ImGui::TextDisabled("No histogram generated");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    ImGui::TextDisabled(
+        "Snapshot time: %.4f",
+        state.humiditySnapshotTime
+    );
+
+    ImGui::TextDisabled(
+        "Frames: %u -> %u",
+        state.humiditySnapshotFirstFrame,
+        state.humiditySnapshotSecondFrame
+    );
+
+    ImGui::TextDisabled(
+        "Interpolation: %.3f",
+        state.humiditySnapshotAlpha
+    );
+
     ImGui::EndChild();
 
-    ImGui::SameLine();
-
     // Vertical Temperature Profile
-    ImGui::BeginChild("TemperatureProfileChart", chartSize, true);
+    ImGui::BeginChild("TemperatureProfileChart", windChartSize, true);
     ImGui::Text("Vertical Profile");
     ImGui::TextDisabled("Altitude vs Temperature");
     ImGui::Separator();
