@@ -2073,6 +2073,7 @@ static void recordAndSubmitFrame(
         computeConstants.frustumPlanes = frustumPlanes;
         computeConstants.alpha = alpha;
         computeConstants.particleCount = particleCount;
+        computeConstants.renderScale = renderScale;
 
         
         // Select the interpolation descriptor set according to activePairIndex.

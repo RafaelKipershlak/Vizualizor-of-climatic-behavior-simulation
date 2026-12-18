@@ -13,9 +13,10 @@ struct ComputePushConstants
     std::array<std::array<float, 4>, 6> frustumPlanes; // 96 bytes (offset 0)
     float alpha;                                       //  4 bytes (offset 96)
     uint32_t particleCount;                            //  4 bytes (offset 100)
+    float renderScale;                                 // 4 bytes (offset 104)
 };
 
-static_assert(sizeof(ComputePushConstants) == 104);
+static_assert(sizeof(ComputePushConstants) == 108);
 
 class ComputeShaders
 {

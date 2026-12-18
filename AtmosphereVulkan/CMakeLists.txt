@@ -97,6 +97,12 @@ set(PROJECT_SOURCES
     src/UIManager.cpp
     src/UIManager.h
     src/FrameManager.h
+    src/HumidityHistogramCompute.h
+    src/HumidityHistogramCompute.cpp
+    src/TemperatureHistogramCompute.h
+    src/TemperatureHistogramCompute.cpp
+    src/WindSpeedHistogramCompute.h
+    src/WindSpeedHistogramCompute.cpp
 )
 
 add_executable(ClimateVisualizer ${PROJECT_SOURCES})

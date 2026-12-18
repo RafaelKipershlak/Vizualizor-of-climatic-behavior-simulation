@@ -29,6 +29,7 @@ layout(push_constant) uniform ComputePushConstants {
     vec4 frustumPlanes[6];
     float alpha;
     uint particleCount;
+    float renderScale;
 } pc;
 
 layout(local_size_x = 64) in;
@@ -73,10 +74,12 @@ void main()
     float alpha = clamp(pc.alpha, 0.0, 1.0);
     vec3 pos = mix(a.posTemp.xyz, b.posTemp.xyz, alpha);
 
+    vec3 cullPos = pos * pc.renderScale;
     
+    // Test cullPos (NOT raw pos) against pc.frustumPlanes[0..5]
     for (int p = 0; p < 6; ++p)
     {
-        float dist = dot(pc.frustumPlanes[p].xyz, pos) + pc.frustumPlanes[p].w;
+        float dist = dot(pc.frustumPlanes[p].xyz, cullPos) + pc.frustumPlanes[p].w;
         if (dist < 0.0)
             return;
     }
