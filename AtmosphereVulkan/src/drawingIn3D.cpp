@@ -553,7 +553,8 @@ static void uploadGeometryBuffers(
 struct LoadedFrame
 {
     FrameHeader header{};
-    std::vector<char> particleData;
+    std::unique_ptr<char[]> particleData;
+    VkDeviceSize particleDataSize = 0;
 };
 
 /**
@@ -864,21 +865,22 @@ static LoadedFrame loadParticleFrame(const char* filepath)
     MmapStreamer streamer;
 
     LoadedFrame loadedFrame{};
-    VkDeviceSize particleDataSize = 0;
 
     const char* mappedData = mapAndValidateParticleFrame(
         streamer,
         filepath,
         loadedFrame.header,
-        particleDataSize
+        loadedFrame.particleDataSize
     );
 
+    const size_t byteCount = static_cast<size_t>(loadedFrame.particleDataSize);
     // Copy the payload before the memory mapping is closed.
-    loadedFrame.particleData.assign(
+    loadedFrame.particleData = std::make_unique<char[]>(byteCount);
+    std::memcpy(
+        loadedFrame.particleData.get(),
         mappedData,
-        mappedData + particleDataSize
+        byteCount
     );
-
     return loadedFrame;
 }
 
@@ -1092,6 +1094,8 @@ static VkResult uploadParticleDataToGpu(
 {
     VkResult result = VK_SUCCESS;
 
+    auto tStart = std::chrono::steady_clock::now();
+
     if (waitForSlot)
     {
         if (!vkSetup->StartUploadRecording(slotIndex))
@@ -1119,10 +1123,17 @@ static VkResult uploadParticleDataToGpu(
         return result;
 
     */
+
+   // Test: clock the time of each of the operations to see the time that takes to perform the operation 
+   
+   auto t0 = std::chrono::steady_clock::now();
+
     if (!stagingBuffer.copyTo(particleData, particleDataSize))
         throw std::runtime_error(
             "Failed to copy particle data into staging buffer!"
         );
+
+    auto t1 = std::chrono::steady_clock::now();
 
     VkCommandBuffer commandBuffer =
         vkSetup->getUploadCommandBuffer(slotIndex);
@@ -1170,10 +1181,23 @@ static VkResult uploadParticleDataToGpu(
             "Failed to finish particle upload recording!"
         );
 
+    auto t2 = std::chrono::steady_clock::now();
+
     if (!vkSetup->submitUploadCommandBuffer(slotIndex))
         throw std::runtime_error(
             "Failed to submit particle upload!"
         );
+    
+    auto t3 = std::chrono::steady_clock::now();
+
+    auto ms = [](auto a, auto b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    std::cout << "[Upload Breakdown] bytes=" << particleDataSize
+          << " | start=" << ms(tStart, t0)
+          << " ms | copyTo=" << ms(t0, t1)
+          << " ms | record=" << ms(t1, t2)
+          << " ms | submit=" << ms(t2, t3) << " ms\n";
 
     std::cout << "Particle upload submitted using slot "
         << slotIndex << "!\n";
@@ -2792,7 +2816,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
         const uint32_t targetFrameIndex = recordingMetadata.frames[targetPos].frameIndex;
 
-        // Fast path 1: Restarting the current frame (already in VRAM)
+        // Fast path 1: Restarting the current frame (already in VRAM). when button '<' is pressed
         if (targetFrameIndex == frameManager.getFirstFrame().frameIndex)
         {
             uiState.simulationTime = frameManager.getFirstFrame().timestamp;
@@ -2802,20 +2826,20 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         // Fast path 2: Stepping to the next frame (already in VRAM)
         if (targetFrameIndex == frameManager.getSecondFrame().frameIndex)
         {
-            if (targetPos == totalFrames - 1)
+            if (targetPos == totalFrames - 1)       // Stepped onto the very last frame
             {
-                uiState.simulationTime = frameManager.getSecondFrame().timestamp;
+                uiState.simulationTime = frameManager.getSecondFrame().timestamp; // Sets the timestamp to frame 9
                 uiState.isPlaying      = false;
                 return;
             }
-
-            if (!hasPendingFrame && !waitingForLoadedFrame)
+            // Normal Case: stepping from (x,x+1) to (x+1,x+2)
+            if (!hasPendingFrame && !waitingForLoadedFrame) // check if x+2 is loaded into the GPU
             {
-                frameManager.advancePair();
-                uiState.simulationTime = frameManager.getFirstFrame().timestamp;
+                frameManager.advancePair();     // switch the active pair to (x+1,x+2)
+                uiState.simulationTime = frameManager.getFirstFrame().timestamp;    // sets the timeframe to x+1
 
-                const uint32_t nextMetadataPosition = targetPos + 2;
-                if (nextMetadataPosition < totalFrames)
+                const uint32_t nextMetadataPosition = targetPos + 2;    // next frame to load: x+3
+                if (nextMetadataPosition < totalFrames)     // if frame x+3 exists
                 {
                     pendingBufferIndex    = frameManager.getAvailableBufferIndex();
                     pendingFrameIndex     = recordingMetadata.frames[nextMetadataPosition].frameIndex;
@@ -2824,7 +2848,7 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 return;
             }
         }
-        
+        // If you jump backward (e.g., to Frame 0), jump 2+ frames forward (e.g., to Frame 7), or step forward while a previous frame is still uploading
         // 1. Stop the background loader before touching the queue or GPU buffers
         {
             std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
@@ -2954,70 +2978,9 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 {
                     std::cout << "\nRestarting simulation from Frame 0...\n";
 
-                    const std::array<FrameHeader, 3> headers =
-                        restoreInitialFrames(
-                            vkSetup,
-                            stagingBuffer0,
-                            stagingBuffer1,
-                            bufferA,
-                            bufferB,
-                            bufferC,
-                            particleCount,
-                            recordingMetadata
-                        );
-
-                    frameManager.reset(
-                        recordingMetadata.frames[0].frameIndex,
-                        headers[0].simulationTime,
-                        recordingMetadata.frames[1].frameIndex,
-                        headers[1].simulationTime,
-                        recordingMetadata.frames[2].frameIndex,
-                        headers[2].simulationTime
-                    );
-
-                    uiState.simulationTime =
-                        static_cast<double>(headers[0].simulationTime);
-
+                    seekToFrame(0);
                     uiState.alpha = 0.0f;
-                    uiState.currentFrame = 0;
-
-                    // Clear any pending frame before restarting playback.
-                    pendingFrame = QueuedFrame{};
-                    hasPendingFrame = false;
-
-                    // Stop and join the previous loader thread.
-                    {
-                        std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
-                        frameLoadingQueue.stopRequested = true;
-                    }
-
-                    frameLoadingQueue.condition.notify_all();
-
-                    if (loaderThread.joinable())
-                        loaderThread.join();
-
-                    // Reset the queue for the next playback cycle.
-                    {
-                        std::lock_guard<std::mutex> lock(frameLoadingQueue.mutex);
-
-                        while (!frameLoadingQueue.frames.empty())
-                            frameLoadingQueue.frames.pop();
-
-                        frameLoadingQueue.finished = false;
-                        frameLoadingQueue.stopRequested = false;
-                        frameLoadingQueue.loadingError = nullptr;
-                    }
-
-                    // Start a new loader for frames 3 and 4.
-                    loaderThread = std::thread([&]()
-                        {
-                            frameLoadingWorker(
-                                frameLoadingQueue,
-                                recordingMetadata,
-                                3,
-                                totalFrames - 3
-                            );
-                        });
+                    uiState.currentFrame = static_cast<int>(frameManager.getFirstFrame().frameIndex);
 
                     std::cout << "Simulation restarted successfully.\n";
                 }
@@ -3177,26 +3140,44 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                 VulkanBuffer& activeStagingBuffer =
                     (activeUploadSlot == 0) ? stagingBuffer0 : stagingBuffer1;
 
-                VkDeviceSize particleDataSize =
-                    static_cast<VkDeviceSize>(pendingFrame.loadedFrame.particleData.size());
+                VkDeviceSize particleDataSize = pendingFrame.loadedFrame.particleDataSize;
+
+                auto uploadStart = std::chrono::steady_clock::now();
 
                 VkResult uploadResult = uploadParticleDataToGpu(
                     vkSetup,
                     activeUploadSlot,
                     activeStagingBuffer,
                     *destinationBuffer,
-                    pendingFrame.loadedFrame.particleData.data(),
+                    pendingFrame.loadedFrame.particleData.get(),
                     particleDataSize,
                     false
                 );
 
+                
                 if (uploadResult == VK_SUCCESS)
                 {
+                    auto tAfterUpload = std::chrono::steady_clock::now();
+
                     // Update metadata only after the upload was submitted.
                     frameManager.setAvailableBufferFrame(
                         pendingFrame.metadata.frameIndex,
                         pendingFrame.metadata.simulationTime
                     );
+
+                    // Prepare the other slot for the next upload.
+                    nextUploadSlot = (activeUploadSlot + 1) % VulkanSetup::UPLOAD_SLOT_COUNT;
+
+                    // The pending frame is no longer needed.
+                    pendingFrame = QueuedFrame{};
+                    hasPendingFrame = false;
+
+                    auto tAfterFree = std::chrono::steady_clock::now();
+
+                    double uploadCallMs = std::chrono::duration<double, std::milli>(tAfterUpload - uploadStart).count();
+                    double freeMs       = std::chrono::duration<double, std::milli>(tAfterFree - tAfterUpload).count();
+                    std::cout << "[Timing] uploadCall=" << uploadCallMs
+                            << " ms | free=" << freeMs << " ms\n";
 
                     std::cout << "Uploaded frame "
                         << pendingFrameIndex
@@ -3205,13 +3186,6 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
                         << " using slot "
                         << activeUploadSlot
                         << '\n';
-
-                    // Prepare the other slot for the next upload.
-                    nextUploadSlot = (activeUploadSlot + 1) % VulkanSetup::UPLOAD_SLOT_COUNT;
-
-                    // The pending frame is no longer needed.
-                    pendingFrame = QueuedFrame{};
-                    hasPendingFrame = false;
                 }
                 else if (uploadResult != VK_NOT_READY)
                 {

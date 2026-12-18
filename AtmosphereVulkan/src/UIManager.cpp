@@ -508,17 +508,21 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
         ImGui::InvisibleButton("##TimelineTrack", ImVec2(trackW, 30.0f));
         const bool isHovering = ImGui::IsItemHovered();
         const bool isDragging = ImGui::IsItemActive();
+        const bool wasDeactivated = ImGui::IsItemDeactivated();
 
         int hoverFrame = displayFrame;
-        if (isHovering || isDragging)
+        if (isHovering || isDragging || wasDeactivated)
         {
             float rel = std::clamp((ImGui::GetIO().MousePos.x - trackPos.x) / trackW, 0.0f, 1.0f);
             hoverFrame = static_cast<int>(std::round(rel * static_cast<float>(maxFrame)));
-            ImGui::SetTooltip("Frame %d", hoverFrame);
+            if (isHovering || isDragging)
+            {
+                ImGui::SetTooltip("Frame %d", hoverFrame);
+            }
         }
 
         // Trigger the GPU seek once on mouse release so dragging stays smooth
-        if (ImGui::IsItemDeactivated())
+        if (wasDeactivated)
         {
             state.seekTargetFrame = hoverFrame;
             state.requestSeek     = true;
