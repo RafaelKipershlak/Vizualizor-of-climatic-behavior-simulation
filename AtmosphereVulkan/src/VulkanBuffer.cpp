@@ -123,7 +123,8 @@ VulkanBuffer::VulkanBuffer(
 	// Persistent host mapping for CPU-accessible buffers
     if (memoryLocation == MemoryType::CpuToGpu || memoryLocation == MemoryType::GpuToCpu)
     {
-        result = vkMapMemory(device, memory, 0, size, 0, &mappedPtr);
+		result = vkMapMemory(device, memory, 0, VK_WHOLE_SIZE, 0, &mappedPtr);
+
         if (result != VK_SUCCESS)
         {
             std::cout << "Failed to persistently map buffer memory!\n";
@@ -279,4 +280,35 @@ VulkanBuffer& VulkanBuffer::operator=(VulkanBuffer&& other) noexcept
         other.mappedPtr = nullptr;
     }
     return *this;
+}
+
+bool VulkanBuffer::invalidateMappedMemory()
+{
+	if (device == VK_NULL_HANDLE ||
+		memory == VK_NULL_HANDLE ||
+		mappedPtr == nullptr)
+	{
+		std::cerr << "Cannot invalidate unmapped buffer memory!\n";
+		return false;
+	}
+
+	VkMappedMemoryRange range{};
+	range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+	range.memory = memory;
+	range.offset = 0;
+	range.size = VK_WHOLE_SIZE;
+
+	VkResult result = vkInvalidateMappedMemoryRanges(
+		device,
+		1,
+		&range
+	);
+
+	if (result != VK_SUCCESS)
+	{
+		std::cerr << "Failed to invalidate mapped buffer memory!\n";
+		return false;
+	}
+
+	return true;
 }

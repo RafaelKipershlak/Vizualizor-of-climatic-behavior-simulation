@@ -34,6 +34,13 @@ class VulkanSetup
         std::vector<VkCommandBuffer> commandBuffers;
         std::vector<VkCommandBuffer> computeCommandBuffers;
 
+        // Analytics
+        VkCommandBuffer analyticsCommandBuffer = VK_NULL_HANDLE;
+        VkFence analyticsFence = VK_NULL_HANDLE;
+        bool analyticsSubmissionFailed = false;
+        bool analyticsRecording = false;
+        bool analyticsCommandBufferReady = false;
+
         // Each upload slot owns its own command buffer and completion fence.
         std::array<VkCommandBuffer, VulkanSetup::UPLOAD_SLOT_COUNT > uploadCommandBuffers{};
         std::array<VkFence, VulkanSetup::UPLOAD_SLOT_COUNT > uploadFences{};
@@ -73,6 +80,15 @@ class VulkanSetup
             VkFence fence = VK_NULL_HANDLE
         );
 
+        bool createAnalyticsCommandBuffer();
+        bool createAnalyticsFence();
+
+        bool StartAnalyticsRecording();
+        bool StopAnalyticsRecording();
+        bool submitAnalyticsCommandBuffer();
+
+        bool waitForAnalyticsCompletion();
+
         // =====================================================
         // Getter Functions
         // =====================================================
@@ -104,6 +120,16 @@ class VulkanSetup
         uint32_t getDeviceCount() const noexcept { return deviceCount; }
         uint32_t getQueueFamilyCount() const noexcept { return queueFamilyCount; }
         uint32_t getCommandBuffersCount() const noexcept { return commandBuffers.size(); }
+
+        VkCommandBuffer getAnalyticsCommandBuffer() const
+        {
+            return analyticsCommandBuffer;
+        }
+
+        VkFence getAnalyticsFence() const
+        {
+            return analyticsFence;
+        }
 
         VkCommandPool getComputeCommandPool() const noexcept
         {

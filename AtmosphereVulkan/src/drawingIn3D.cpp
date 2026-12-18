@@ -37,6 +37,9 @@
 #include <utility>
 #include <nlohmann/json.hpp>
 #include <limits>
+#include "TemperatureHistogramCompute.h"
+#include "WindSpeedHistogramCompute.h"
+#include "HumidityHistogramCompute.h"
 
 std::vector<EarthVertex> generateSphereVertices(
     uint32_t slices,
@@ -238,6 +241,7 @@ static GraphicsPipeline createParticlePipeline(
     particleConfig.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
     particleConfig.depthWriteEnable = VK_FALSE; // Depth-tested against Earth, but particles don't block each other
     particleConfig.blendingEnable = VK_TRUE;    // Smooth alpha blending for soft circular dots
+    particleConfig.pushConstantSize = sizeof(ParticlePushConstants);
 
     return GraphicsPipeline(
         device,
@@ -276,6 +280,7 @@ static GraphicsPipeline createEarthPipeline(
     meshConfig.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; // means every three vertices form a triangle.
     meshConfig.depthWriteEnable = VK_TRUE; // means depth values are written.
     meshConfig.blendingEnable = VK_FALSE; // means blending is disabled.
+    meshConfig.pushConstantSize = sizeof(PushConstants);
 
     return GraphicsPipeline(
         device,
@@ -1838,19 +1843,41 @@ static bool acquireNextSwapchainImage(
 static void processCameraInputAndUpdateBuffer(
     GLFWwindow* window,
     UIManager& ui,
+    UIState& uiState,
     Camera& camera,
     VulkanBuffer& cameraBuffer)
 {
     //angleX += 0.01f;
     //angleY += 0.01f;
 
-    if (!ui.wantsMouse() && glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS)
+    if (!ui.wantsMouse())
     {
-        double mouseX, mouseY;
+        const bool leftMousePressed =
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
 
-        glfwGetCursorPos(window, &mouseX, &mouseY);
+        const bool rightMousePressed =
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
 
-        camera.updateCameraYaw(mouseX, mouseY);
+        if (leftMousePressed || rightMousePressed)
+        {
+            double mouseX, mouseY;
+            glfwGetCursorPos(window, &mouseX, &mouseY);
+
+            if (leftMousePressed)
+            {
+                // Existing behavior: left-click rotates the camera.
+                camera.updateCameraYaw(mouseX, mouseY);
+            }
+            else
+            {
+                // New behavior: right-click pans the camera.
+                camera.updateCameraPan(mouseX, mouseY);
+            }
+        }
+        else
+        {
+            camera.setFirstMouse(true);
+        }
     }
     else
     {
@@ -1878,6 +1905,20 @@ static void processCameraInputAndUpdateBuffer(
         {
             camera.updateVerticalPosition(-0.1f); // move backwards
         }
+    }
+
+    constexpr float zoomStep = 0.5f;
+
+    if (uiState.requestZoomIn)
+    {
+        camera.updateZoom(zoomStep);
+        uiState.requestZoomIn = false;
+    }
+
+    if (uiState.requestZoomOut)
+    {
+        camera.updateZoom(-zoomStep);
+        uiState.requestZoomOut = false;
     }
 
     // Update the camera's yaw and pitch based on mouse movement
@@ -1911,6 +1952,10 @@ static void recordAndSubmitFrame(
     const VulkanBuffer& indicesBuffer,
     uint32_t indexCount,
     const Camera::Mat4& model,
+    float renderScale,
+    int colorMapMode,
+    float colorMapMinValue,
+    float colorMapMaxValue,
     ComputeShaders& particleInterpolationCompute,
     const VulkanBuffer& renderQueue,
     uint32_t particleCount,
@@ -2168,6 +2213,23 @@ static void recordAndSubmitFrame(
         // --- Draw Climate Particles ---
         particlePipeline.bind(commandBuffer);
 
+        // Pass the shared render scale to the particle vertex shader.
+        ParticlePushConstants particlePushConstants{};
+
+        particlePushConstants.renderScale = renderScale;
+        particlePushConstants.colorMapMode = static_cast<uint32_t>(colorMapMode);
+        particlePushConstants.minValue = colorMapMinValue;
+        particlePushConstants.maxValue = colorMapMaxValue;
+
+        vkCmdPushConstants(
+            commandBuffer,
+            particlePipeline.getPipelineLayout(),
+            VK_SHADER_STAGE_VERTEX_BIT,
+            0,
+            sizeof(ParticlePushConstants),
+            &particlePushConstants
+        );
+
         vkCmdBindDescriptorSets(
             commandBuffer,
             VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -2363,6 +2425,45 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     VkDevice device = vkSetup->getDevice();
     VkPhysicalDevice physicalDevice = vkSetup->getPhysicalDevice();
 
+    struct RenderedFrameMetadata
+    {
+        bool valid = false;
+        double simulationTime = 0.0;
+        uint32_t firstFrameIndex = 0;
+        uint32_t secondFrameIndex = 0;
+        float alpha = 0.0f;
+    };
+
+    // Added for label 4
+    RenderedFrameMetadata lastRenderedMetadata;
+    TemperatureAnalyticsResult temperatureSnapshot{};
+    bool hasTemperatureSnapshot = false;
+    double snapshotSimulationTime = 0.0;
+    uint32_t snapshotFirstFrame = 0;
+    uint32_t snapshotSecondFrame = 0;
+    float snapshotAlpha = 0.0f;
+    bool temperatureSnapshotIsStale = false;
+
+    WindSpeedAnalyticsResult windSpeedSnapshot{};
+    bool hasWindSpeedSnapshot = false;
+
+    double windSnapshotSimulationTime = 0.0;
+    uint32_t windSnapshotFirstFrame = 0;
+    uint32_t windSnapshotSecondFrame = 0;
+    float windSnapshotAlpha = 0.0f;
+
+    bool windSpeedSnapshotIsStale = false;
+
+    HumidityAnalyticsResult humiditySnapshot{};
+    bool hasHumiditySnapshot = false;
+
+    double humiditySnapshotSimulationTime = 0.0;
+    uint32_t humiditySnapshotFirstFrame = 0;
+    uint32_t humiditySnapshotSecondFrame = 0;
+    float humiditySnapshotAlpha = 0.0f;
+
+    bool humiditySnapshotIsStale = false;
+
     // 1. Create surface
     VulkanSurface surface(vkSetup->getInstance(), window, physicalDevice, vkSetup->getGraphicsFamily());
 
@@ -2420,13 +2521,6 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
     std::vector<EarthVertex> vertices = generateSphereVertices(slices, stacks, radius);
 
     std::vector<uint32_t> indices = generateSphereIndices(slices, stacks);
-
-    Camera::Mat4 model = { {
-        {{1.0f, 0.0f, 0.0f, 0.0f}},
-        {{0.0f, 1.0f, 0.0f, 0.0f}},
-        {{0.0f, 0.0f, 1.0f, 0.0f}},
-        {{0.0f, 0.0f, 0.0f, 1.0f}}
-    } };
 
     VkDeviceSize vBufferSize = sizeof(EarthVertex) * vertices.size();
 
@@ -2524,6 +2618,27 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         throw std::runtime_error(
             "Recording must contain at least three frames.");
     }
+
+    // Desired Earth radius in render-space units.
+    // This can later be controlled by the Camera & View UI.
+    const float renderedEarthRadius = 1.0f;
+
+    if (!std::isfinite(recordingMetadata.radius) ||
+        recordingMetadata.radius <= 0.0)
+    {
+        throw std::runtime_error("Invalid recording Earth radius.");
+    }
+
+    const float renderScale =
+        renderedEarthRadius /
+        static_cast<float>(recordingMetadata.radius);
+
+    Camera::Mat4 model = { {
+        { { renderedEarthRadius, 0.0f, 0.0f, 0.0f } },
+        { { 0.0f, renderedEarthRadius, 0.0f, 0.0f } },
+        { { 0.0f, 0.0f, renderedEarthRadius, 0.0f } },
+        { { 0.0f, 0.0f, 0.0f, 1.0f } }
+    } };
 
     // ============================================
     // Step A - Map and validate the particle frame
@@ -2700,6 +2815,30 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
         renderQueue,
         indirectDrawBuffer,
         "shaders/particle_interpolate.comp.spv"
+    );
+
+    TemperatureHistogramCompute temperatureHistogramCompute(
+        device,
+        physicalDevice,
+        renderQueue,
+        particleCount,
+        "shaders/temperature_histogram.comp.spv"
+    );
+
+    WindSpeedHistogramCompute windSpeedHistogramCompute(
+        device,
+        physicalDevice,
+        renderQueue,
+        particleCount,
+        "shaders/wind_speed_histogram.comp.spv"
+    );
+
+    HumidityHistogramCompute humidityHistogramCompute(
+        device,
+        physicalDevice,
+        renderQueue,
+        particleCount,
+        "shaders/HumidityHistogram.comp.spv"
     );
 
     // Initial upload of Frame A using slot 0.
@@ -2959,6 +3098,398 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             continue;
         }
 
+        if (uiState.requestTemperatureHistogram)
+        {
+            // Consume the request, even if analytics cannot run.
+            uiState.requestTemperatureHistogram = false;
+
+            // Analytics must only run while paused.
+            if (!uiState.isPlaying && lastRenderedMetadata.valid)
+            {
+                bool analyticsOk = false;
+
+                if (vkSetup->StartAnalyticsRecording())
+                {
+                    VkCommandBuffer analyticsCmd =
+                        vkSetup->getAnalyticsCommandBuffer();
+
+                    bool recordingOk = true;
+
+                    const VkDeviceSize particleBufferSize =
+                        static_cast<VkDeviceSize>(particleCount) *
+                        sizeof(Particle);
+
+                    // Make the previous interpolation output available to analytics.
+                    Sync::bufferBarrier(
+                        analyticsCmd,
+                        renderQueue.getBuffer(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT,
+                        0,
+                        particleBufferSize
+                    );
+
+                    temperatureHistogramCompute.recordDispatch(
+                        analyticsCmd,
+                        uiState.temperatureColorRange.minValue,
+                        uiState.temperatureColorRange.maxValue
+                    );
+
+                    if (recordingOk)
+                    {
+                        // Ensure analytics has finished reading renderQueue
+                        // before a later interpolation writes to it.
+                        Sync::bufferBarrier(
+                            analyticsCmd,
+                            renderQueue.getBuffer(),
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_WRITE_BIT,
+                            0,
+                            particleBufferSize
+                        );
+
+                        recordingOk =
+                            temperatureHistogramCompute.recordReadback(analyticsCmd);
+                    }
+
+                    // End recording even if one of the recording operations failed.
+                    bool stoppedOk = vkSetup->StopAnalyticsRecording();
+
+                    if (recordingOk &&
+                        stoppedOk &&
+                        vkSetup->submitAnalyticsCommandBuffer() &&
+                        vkSetup->waitForAnalyticsCompletion())
+                    {
+                        TemperatureAnalyticsResult newResult{};
+
+                        //This copies the results only after successful GPU execution and readback. When playback resumes, the histogram data remains unchanged.
+                        if (temperatureHistogramCompute.getResults(newResult))
+                        {
+                            // Keep the complete analytics snapshot.
+                            temperatureSnapshot = newResult;
+                            hasTemperatureSnapshot = true;
+                            temperatureSnapshotIsStale = false;
+
+                            // Store snapshot metadata.
+                            snapshotSimulationTime = lastRenderedMetadata.simulationTime;
+                            snapshotFirstFrame = lastRenderedMetadata.firstFrameIndex;
+                            snapshotSecondFrame = lastRenderedMetadata.secondFrameIndex;
+                            snapshotAlpha = lastRenderedMetadata.alpha;
+
+                            // Transfer results to the UI.
+                            uiState.hasTemperatureHistogram = true;
+                            uiState.temperatureHistogramIsStale = false;
+
+                            uiState.temperatureMin = newResult.minTemperature;
+                            uiState.temperatureMax = newResult.maxTemperature;
+                            uiState.temperatureValidCount = newResult.validCount;
+
+                            for (size_t i = 0; i < 64; ++i)
+                            {
+                                uiState.temperatureHistogramBins[i] = newResult.bins[i];
+                            }
+
+                            uiState.temperatureSnapshotTime = snapshotSimulationTime;
+                            uiState.temperatureSnapshotFirstFrame = snapshotFirstFrame;
+                            uiState.temperatureSnapshotSecondFrame = snapshotSecondFrame;
+                            uiState.temperatureSnapshotAlpha = snapshotAlpha;
+
+                            analyticsOk = true;
+                        }
+                    }
+                }
+
+                if (!analyticsOk)
+                {
+                    std::cerr << "Temperature histogram generation failed.\n";
+                }
+            }
+        }
+
+        if (uiState.requestWindHistogram)
+        {
+            // Consume the request, even if analytics cannot run.
+            uiState.requestWindHistogram = false;
+
+            // Analytics must only run while paused.
+            if (!uiState.isPlaying && lastRenderedMetadata.valid)
+            {
+                bool analyticsOk = false;
+
+                if (vkSetup->StartAnalyticsRecording())
+                {
+                    VkCommandBuffer analyticsCmd =
+                        vkSetup->getAnalyticsCommandBuffer();
+
+                    const VkDeviceSize particleBufferSize =
+                        static_cast<VkDeviceSize>(particleCount) *
+                        sizeof(Particle);
+
+                    // Make the previous interpolation output available to analytics.
+                    Sync::bufferBarrier(
+                        analyticsCmd,
+                        renderQueue.getBuffer(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT,
+                        0,
+                        particleBufferSize
+                    );
+
+                    bool recordingOk =
+                        windSpeedHistogramCompute.recordDispatch(
+                            analyticsCmd,
+                            uiState.windSpeedColorRange.minValue,
+                            uiState.windSpeedColorRange.maxValue
+                        );
+
+                    if (recordingOk)
+                    {
+                        // Ensure analytics has finished reading renderQueue
+                        // before a later interpolation writes to it.
+                        Sync::bufferBarrier(
+                            analyticsCmd,
+                            renderQueue.getBuffer(),
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_WRITE_BIT,
+                            0,
+                            particleBufferSize
+                        );
+
+                        recordingOk =
+                            windSpeedHistogramCompute.recordReadback(analyticsCmd);
+
+                    }
+
+                    // End recording even if a recording operation failed.
+                    bool stoppedOk = vkSetup->StopAnalyticsRecording();
+
+                    if (recordingOk &&
+                        stoppedOk &&
+                        vkSetup->submitAnalyticsCommandBuffer() &&
+                        vkSetup->waitForAnalyticsCompletion())
+                    {
+                        WindSpeedAnalyticsResult newResult{};
+
+                        bool resultsRead = windSpeedHistogramCompute.getResults(newResult);
+
+                        std::cerr << "[Wind] getResults = "
+                            << resultsRead << '\n';
+
+                        if (resultsRead)
+                        {
+                            uint64_t totalParticlesInBins = 0;
+
+                            for (uint32_t count : newResult.bins)
+                            {
+                                totalParticlesInBins += count;
+                            }
+
+                            std::cerr << "[Wind] Total histogram bin count = "
+                                << totalParticlesInBins << '\n';
+                            // Keep the complete wind analytics snapshot.
+                            windSpeedSnapshot = newResult;
+                            hasWindSpeedSnapshot = true;
+                            windSpeedSnapshotIsStale = false;
+
+                            // Store snapshot metadata.
+                            windSnapshotSimulationTime =
+                                lastRenderedMetadata.simulationTime;
+
+                            windSnapshotFirstFrame =
+                                lastRenderedMetadata.firstFrameIndex;
+
+                            windSnapshotSecondFrame =
+                                lastRenderedMetadata.secondFrameIndex;
+
+                            windSnapshotAlpha =
+                                lastRenderedMetadata.alpha;
+
+                            // Transfer results to the UI.
+                            uiState.hasWindHistogram = true;
+                            uiState.windHistogramIsStale = false;
+
+                            for (size_t i = 0; i < 64; ++i)
+                            {
+                                uiState.windHistogramBins[i] =
+                                    newResult.bins[i];
+                            }
+
+                            uiState.windSnapshotTime =
+                                windSnapshotSimulationTime;
+
+                            uiState.windSnapshotFirstFrame =
+                                windSnapshotFirstFrame;
+
+                            uiState.windSnapshotSecondFrame =
+                                windSnapshotSecondFrame;
+
+                            uiState.windSnapshotAlpha =
+                                windSnapshotAlpha;
+
+                            analyticsOk = true;
+                        }
+                    }
+                }
+
+                if (!analyticsOk)
+                {
+                    std::cerr << "Wind speed histogram generation failed.\n";
+                }
+            }
+        }
+
+
+        if (uiState.requestHumidityHistogram)
+        {
+            // Consume the request, even if analytics cannot run.
+            uiState.requestHumidityHistogram = false;
+
+            // Analytics must only run while paused.
+            if (!uiState.isPlaying && lastRenderedMetadata.valid)
+            {
+                bool analyticsOk = false;
+
+                if (vkSetup->StartAnalyticsRecording())
+                {
+                    VkCommandBuffer analyticsCmd =
+                        vkSetup->getAnalyticsCommandBuffer();
+
+                    const VkDeviceSize particleBufferSize =
+                        static_cast<VkDeviceSize>(particleCount) *
+                        sizeof(Particle);
+
+                    // Make the previous interpolation output available to analytics.
+                    Sync::bufferBarrier(
+                        analyticsCmd,
+                        renderQueue.getBuffer(),
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                        VK_ACCESS_2_SHADER_READ_BIT,
+                        0,
+                        particleBufferSize
+                    );
+
+                    // Humidity q is reconstructed in the range 0.0–0.1.
+                    bool recordingOk =
+                        humidityHistogramCompute.recordDispatch(
+                            analyticsCmd,
+                            uiState.humidityColorRange.minValue,
+                            uiState.humidityColorRange.maxValue
+                        );
+
+                    if (recordingOk)
+                    {
+                        // Ensure analytics has finished reading renderQueue
+                        // before a later interpolation writes to it.
+                        Sync::bufferBarrier(
+                            analyticsCmd,
+                            renderQueue.getBuffer(),
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_READ_BIT,
+                            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                            VK_ACCESS_2_SHADER_WRITE_BIT,
+                            0,
+                            particleBufferSize
+                        );
+
+                        recordingOk =
+                            humidityHistogramCompute.recordReadback(analyticsCmd);
+                    }
+
+                    // End recording even if a recording operation failed.
+                    bool stoppedOk = vkSetup->StopAnalyticsRecording();
+
+                    if (recordingOk &&
+                        stoppedOk &&
+                        vkSetup->submitAnalyticsCommandBuffer() &&
+                        vkSetup->waitForAnalyticsCompletion())
+                    {
+                        HumidityAnalyticsResult newResult{};
+
+                        bool resultsRead =
+                            humidityHistogramCompute.getResults(newResult);
+
+                        std::cerr << "[Humidity] getResults = "
+                            << resultsRead << '\n';
+
+                        if (resultsRead)
+                        {
+                            uint64_t totalParticlesInBins = 0;
+
+                            for (uint32_t count : newResult.bins)
+                            {
+                                totalParticlesInBins += count;
+                            }
+
+                            std::cerr << "[Humidity] Total histogram bin count = "
+                                << totalParticlesInBins << '\n';
+
+                            // Keep the complete humidity analytics snapshot.
+                            humiditySnapshot = newResult;
+                            hasHumiditySnapshot = true;
+                            humiditySnapshotIsStale = false;
+
+                            // Store snapshot metadata.
+                            humiditySnapshotSimulationTime =
+                                lastRenderedMetadata.simulationTime;
+
+                            humiditySnapshotFirstFrame =
+                                lastRenderedMetadata.firstFrameIndex;
+
+                            humiditySnapshotSecondFrame =
+                                lastRenderedMetadata.secondFrameIndex;
+
+                            humiditySnapshotAlpha =
+                                lastRenderedMetadata.alpha;
+
+                            // Transfer results to the UI.
+                            uiState.hasHumidityHistogram = true;
+                            uiState.humidityHistogramIsStale = false;
+
+                            uiState.humidityMin = newResult.minHumidity;
+                            uiState.humidityMax = newResult.maxHumidity;
+                            uiState.humidityValidCount = newResult.validCount;
+
+                            for (size_t i = 0; i < 64; ++i)
+                            {
+                                uiState.humidityHistogramBins[i] =
+                                    newResult.bins[i];
+                            }
+
+                            uiState.humiditySnapshotTime =
+                                humiditySnapshotSimulationTime;
+
+                            uiState.humiditySnapshotFirstFrame =
+                                humiditySnapshotFirstFrame;
+
+                            uiState.humiditySnapshotSecondFrame =
+                                humiditySnapshotSecondFrame;
+
+                            uiState.humiditySnapshotAlpha =
+                                humiditySnapshotAlpha;
+
+                            analyticsOk = true;
+                        }
+                    }
+                }
+
+                if (!analyticsOk)
+                {
+                    std::cerr << "Humidity histogram generation failed.\n";
+                }
+            }
+        }
+
+
         // Check whether the active frame pair has finished.
         
         // Check whether the active frame pair has reached its time boundary.
@@ -3201,7 +3732,31 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
 
         uiState.currentFrame = static_cast<int>(frameManager.getFirstFrame().frameIndex);
 
-        processCameraInputAndUpdateBuffer(window, ui, camera, cameraBuffer);
+        processCameraInputAndUpdateBuffer(window, ui, uiState, camera, cameraBuffer);
+
+        ColorMappingRange activeColorRange{};
+
+        switch (uiState.colorMapMode)
+        {
+        case 0:
+            activeColorRange = uiState.temperatureColorRange;
+            break;
+
+        case 1:
+            activeColorRange = uiState.windSpeedColorRange;
+            break;
+
+        case 2:
+            activeColorRange = uiState.humidityColorRange;
+            break;
+
+        case 3:
+            activeColorRange = uiState.latentHeatColorRange;
+            break;
+
+        default:
+            throw std::runtime_error("Invalid color map mode.");
+        }
 
         recordAndSubmitFrame(
             vkSetup,
@@ -3218,6 +3773,10 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             indicesBuffer,
             static_cast<uint32_t>(indices.size()),
             model,
+            renderScale,
+            uiState.colorMapMode,
+            activeColorRange.minValue,
+            activeColorRange.maxValue,
 
             particleInterpolationCompute,
             renderQueue,
@@ -3232,6 +3791,86 @@ void draw(VulkanSetup* vkSetup, GLFWwindow* window)
             indirectDrawBuffer,
             camera.getFrustumPlanes()
         );
+
+        lastRenderedMetadata.valid = true;
+        lastRenderedMetadata.simulationTime = uiState.simulationTime;
+        lastRenderedMetadata.firstFrameIndex =
+            frameManager.getFirstFrame().frameIndex;
+        lastRenderedMetadata.secondFrameIndex =
+            frameManager.getSecondFrame().frameIndex;
+        lastRenderedMetadata.alpha = uiState.alpha;
+
+        if (hasTemperatureSnapshot)
+        {
+            constexpr double timeEpsilon = 1e-9;
+            constexpr float alphaEpsilon = 1e-6f;
+
+            const bool stateChanged =
+                std::abs(lastRenderedMetadata.simulationTime -
+                    snapshotSimulationTime) > timeEpsilon ||
+                lastRenderedMetadata.firstFrameIndex != snapshotFirstFrame ||
+                lastRenderedMetadata.secondFrameIndex != snapshotSecondFrame ||
+                std::abs(lastRenderedMetadata.alpha -
+                    snapshotAlpha) > alphaEpsilon;
+
+            if (stateChanged)
+            {
+                temperatureSnapshotIsStale = true;
+                uiState.temperatureHistogramIsStale = true;
+            }
+        }
+
+        if (hasWindSpeedSnapshot)
+        {
+            constexpr double timeEpsilon = 1e-9;
+            constexpr float alphaEpsilon = 1e-6f;
+
+            const bool stateChanged =
+                std::abs(lastRenderedMetadata.simulationTime -
+                    windSnapshotSimulationTime) > timeEpsilon ||
+                lastRenderedMetadata.firstFrameIndex != windSnapshotFirstFrame ||
+                lastRenderedMetadata.secondFrameIndex != windSnapshotSecondFrame ||
+                std::abs(lastRenderedMetadata.alpha -
+                    windSnapshotAlpha) > alphaEpsilon;
+
+            if (stateChanged)
+            {
+                windSpeedSnapshotIsStale = true;
+                uiState.windHistogramIsStale = true;
+            }
+        }
+
+
+        if (hasHumiditySnapshot)
+        {
+            constexpr double timeEpsilon = 1e-9;
+            constexpr float alphaEpsilon = 1e-6f;
+
+            const bool timeChanged =
+                std::abs(
+                    lastRenderedMetadata.simulationTime -
+                    humiditySnapshotSimulationTime
+                ) > timeEpsilon;
+
+            const bool framesChanged =
+                lastRenderedMetadata.firstFrameIndex !=
+                humiditySnapshotFirstFrame ||
+                lastRenderedMetadata.secondFrameIndex !=
+                humiditySnapshotSecondFrame;
+
+            const bool alphaChanged =
+                std::abs(
+                    lastRenderedMetadata.alpha -
+                    humiditySnapshotAlpha
+                ) > alphaEpsilon;
+
+            if (timeChanged || framesChanged || alphaChanged)
+            {
+                humiditySnapshotIsStale = true;
+                uiState.humidityHistogramIsStale = true;
+            }
+        }
+
 
         if (presentFrame(vkSetup, swapchain, frameSync, currentFrame, imageIndex, framebufferResized))
         {
@@ -3377,6 +4016,20 @@ int runVisualizer()
         std::cout << "\n \033[0m";
 
         vkSetup.createCommandBuffers();
+
+        if (!vkSetup.createAnalyticsCommandBuffer())
+        {
+            throw std::runtime_error(
+                "Failed to create analytics command buffer!"
+            );
+        }
+
+        if (!vkSetup.createAnalyticsFence())
+        {
+            throw std::runtime_error(
+                "Failed to create analytics fence!"
+            );
+        }
 
         for (uint32_t slot = 0; slot < VulkanSetup::UPLOAD_SLOT_COUNT; ++slot)
         {

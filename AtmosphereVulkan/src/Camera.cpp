@@ -29,6 +29,7 @@ Camera::Camera(uint32_t surfaceWidth, uint32_t surfaceHeight)
 
     cameraPosForward = -5.0f;
     cameraPosRight = 0.0f;
+    cameraPosUp = 0.0f;
 }
 
 void Camera::updateCameraYaw(double mouseX, double mouseY) 
@@ -49,6 +50,42 @@ void Camera::updateCameraYaw(double mouseX, double mouseY)
     // Update camera angles
     cameraYawDegrees -= static_cast<float>(deltaX) * mouseSensitivity;
     cameraPitchDegrees += static_cast<float>(deltaY) * mouseSensitivity;
+}
+
+void Camera::updateCameraPan(double mouseX, double mouseY)
+{
+    if (firstMouse)
+    {
+        lastMouseX = mouseX;
+        lastMouseY = mouseY;
+        firstMouse = false;
+        return;
+    }
+
+    const double deltaX = mouseX - lastMouseX;
+    const double deltaY = mouseY - lastMouseY;
+
+    lastMouseX = mouseX;
+    lastMouseY = mouseY;
+
+    constexpr float panSensitivity = 0.01f;
+
+    cameraPosRight -= static_cast<float>(deltaX) * panSensitivity;
+    cameraPosUp += static_cast<float>(deltaY) * panSensitivity;
+}
+
+void Camera::updateZoom(float units)
+{
+    constexpr float minDistance = -0.5f;
+    constexpr float maxDistance = -100.0f;
+
+    cameraPosForward += units;
+
+    cameraPosForward = std::clamp(
+        cameraPosForward,
+        maxDistance,
+        minDistance
+    );
 }
 
 void Camera::updateCameraYaw()

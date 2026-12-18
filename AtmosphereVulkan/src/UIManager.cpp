@@ -8,6 +8,8 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <cmath>
+#include <iostream>
 
 namespace
 {
@@ -180,17 +182,24 @@ void UIManager::drawUI(UIState& state, float fps)
     ImGui::NewFrame();
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
+
     const float headerH = 34.0f;
     const float leftW = std::clamp(vp->Size.x * 0.22f, 300.0f, 340.0f);
-
-    // In drawLayersPanel():
-    float labelW = 108.0f;
     const float bottomH = state.showTimelinePanel ? 98.0f : 0.0f;
+    const float rightW = std::clamp(vp->Size.x * 0.25f, 300.0f, 360.0f);
 
     drawHeaderBar(state, fps);
 
-    if (state.showLayersPanel)   drawLayersPanel(state, headerH, bottomH, leftW);
-    if (state.showTimelinePanel) drawTimelinePanel(state, bottomH);
+    if (state.showLayersPanel)
+        drawLayersPanel(state, headerH, bottomH, leftW);
+
+    drawNavigationToolbar(state, headerH, bottomH, leftW, rightW);
+
+    if (state.showInfoPanel)
+        drawInfoPanel(state, headerH, bottomH, rightW);
+
+    if (state.showTimelinePanel)
+        drawTimelinePanel(state, bottomH);
 }
 
 void UIManager::render(VkCommandBuffer commandBuffer)
@@ -375,34 +384,150 @@ void UIManager::drawLayersPanel(UIState& state, float topY, float bottomH, float
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::Combo("##ColorMap", &state.colorMapMode, colorModes, 4);
 
-        // Scientific Temperature Legend (-60°C -> +60°C)
+
+        // --------------------------------------------------
+        // Color Mapping Range
+        // --------------------------------------------------
+
+        ColorMappingRange* activeRange = nullptr;
+        const char* colorUnit = "";
+
+        switch (state.colorMapMode)
+        {
+        case 0:
+            activeRange = &state.temperatureColorRange;
+            colorUnit = "C";
+            break;
+
+        case 1:
+            activeRange = &state.windSpeedColorRange;
+            colorUnit = "m/s";
+            break;
+
+        case 2:
+            activeRange = &state.humidityColorRange;
+            colorUnit = "g/kg";
+            break;
+
+        case 3:
+            activeRange = &state.latentHeatColorRange;
+            colorUnit = "";
+            break;
+
+        default:
+            activeRange = &state.temperatureColorRange;
+            break;
+        }
+
         ImGui::Spacing();
+
         ImVec2 barPos = ImGui::GetCursorScreenPos();
         float barW = ImGui::GetContentRegionAvail().x - 22.0f;
         float barH = 12.0f;
 
-        ImU32 c0 = makeU32(25,  75,  230, 255, lin);
-        ImU32 c1 = makeU32(30,  200, 230, 255, lin);
-        ImU32 c2 = makeU32(240, 215, 70,  255, lin);
-        ImU32 c3 = makeU32(235, 65,  30,  255, lin);
+        ImU32 c0 = makeU32(25, 75, 230, 255, lin);
+        ImU32 c1 = makeU32(30, 200, 230, 255, lin);
+        ImU32 c2 = makeU32(240, 215, 70, 255, lin);
+        ImU32 c3 = makeU32(235, 65, 30, 255, lin);
 
         float seg = barW / 3.0f;
-        dl->AddRectFilledMultiColor(ImVec2(barPos.x,            barPos.y), ImVec2(barPos.x + seg,        barPos.y + barH), c0, c1, c1, c0);
-        dl->AddRectFilledMultiColor(ImVec2(barPos.x + seg,      barPos.y), ImVec2(barPos.x + seg * 2.0f, barPos.y + barH), c1, c2, c2, c1);
-        dl->AddRectFilledMultiColor(ImVec2(barPos.x + seg * 2.0f, barPos.y), ImVec2(barPos.x + barW,     barPos.y + barH), c2, c3, c3, c2);
+
+        dl->AddRectFilledMultiColor(
+            ImVec2(barPos.x, barPos.y),
+            ImVec2(barPos.x + seg, barPos.y + barH),
+            c0, c1, c1, c0
+        );
+
+        dl->AddRectFilledMultiColor(
+            ImVec2(barPos.x + seg, barPos.y),
+            ImVec2(barPos.x + seg * 2.0f, barPos.y + barH),
+            c1, c2, c2, c1
+        );
+
+        dl->AddRectFilledMultiColor(
+            ImVec2(barPos.x + seg * 2.0f, barPos.y),
+            ImVec2(barPos.x + barW, barPos.y + barH),
+            c2, c3, c3, c2
+        );
 
         ImU32 lblCol = makeU32(150, 165, 190, 255, lin);
-        dl->AddText(ImVec2(barPos.x + barW + 6.0f, barPos.y - 1.0f), lblCol, "C");
 
-        const char* ticks[5] = { "-60", "-30", "0", "30", "60" };
+        dl->AddText(
+            ImVec2(barPos.x + barW + 6.0f, barPos.y - 1.0f),
+            lblCol,
+            colorUnit
+        );
+
+        // Dynamic numerical labels
+        char ticks[5][32];
+
         for (int t = 0; t < 5; t++)
         {
             float frac = static_cast<float>(t) / 4.0f;
-            float tw   = ImGui::CalcTextSize(ticks[t]).x;
-            float tx   = barPos.x + frac * barW - frac * tw;
-            dl->AddText(ImVec2(tx, barPos.y + barH + 3.0f), lblCol, ticks[t]);
+
+            float value = activeRange->minValue +
+                (activeRange->maxValue - activeRange->minValue) * frac;
+
+            snprintf(ticks[t], sizeof(ticks[t]), "%.2f", value);
+
+            float tw = ImGui::CalcTextSize(ticks[t]).x;
+            float tx = barPos.x + frac * barW - frac * tw;
+
+            dl->AddText(
+                ImVec2(tx, barPos.y + barH + 3.0f),
+                lblCol,
+                ticks[t]
+            );
         }
+
         ImGui::Dummy(ImVec2(barW + 22.0f, barH + 18.0f));
+
+        // --------------------------------------------------
+        // Editable Color Mapping Range
+        // --------------------------------------------------
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Color Range");
+
+        float previousMin = activeRange->minValue;
+        float previousMax = activeRange->maxValue;
+
+        bool rangeChanged = false;
+
+        ImGui::SetNextItemWidth(100.0f);
+        rangeChanged |= ImGui::InputFloat(
+            "Min##ColorRange",
+            &activeRange->minValue,
+            0.1f,
+            1.0f,
+            "%.2f"
+        );
+
+        ImGui::SameLine();
+
+        ImGui::SetNextItemWidth(100.0f);
+        rangeChanged |= ImGui::InputFloat(
+            "Max##ColorRange",
+            &activeRange->maxValue,
+            0.1f,
+            1.0f,
+            "%.2f"
+        );
+
+        // Reject invalid ranges and restore the previous values.
+        if (rangeChanged)
+        {
+            bool validRange =
+                std::isfinite(activeRange->minValue) &&
+                std::isfinite(activeRange->maxValue) &&
+                activeRange->minValue < activeRange->maxValue;
+
+            if (!validRange)
+            {
+                activeRange->minValue = previousMin;
+                activeRange->maxValue = previousMax;
+            }
+        }
 
         // Reset View button pinned near bottom
         float availY = ImGui::GetContentRegionAvail().y;
@@ -622,4 +747,1034 @@ void UIManager::drawTimelinePanel(UIState& state, float bottomH)
         );
     }
     ImGui::End();
+}
+
+// =========================================================================
+// Panel 3: Viewport Navigation Toolbar
+// =========================================================================
+void UIManager::drawNavigationToolbar(
+    UIState& state,
+    float topY,
+    float bottomH,
+    float leftW,
+    float rightW)
+{
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+
+    constexpr float pad = 8.0f;
+    constexpr float toolbarW = 58.0f;
+    constexpr float buttonSize = 40.0f;
+    constexpr float compassClearance = 80.0f;
+
+    const float toolbarX = vp->Pos.x + vp->Size.x - rightW - toolbarW;
+    const float toolbarY = vp->Pos.y + topY + pad;
+
+    const float availableHeight =
+        vp->Size.y - topY - bottomH - compassClearance - pad * 2.0f;
+
+    const float toolbarH = std::max(120.0f, availableHeight);
+
+    ImGui::SetNextWindowPos(
+        ImVec2(toolbarX, toolbarY),
+        ImGuiCond_Always
+    );
+
+    ImGui::SetNextWindowSize(
+        ImVec2(toolbarW, toolbarH),
+        ImGuiCond_Always
+    );
+
+    ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse |
+        ImGuiWindowFlags_NoSavedSettings;
+
+    if (ImGui::Begin("NavigationToolbar", nullptr, flags))
+    {
+        const bool lin = useLinearColors;
+
+        ImGui::SetCursorPosX(
+            (ImGui::GetWindowWidth() - ImGui::CalcTextSize("VIEW").x) * 0.5f
+        );
+
+        ImGui::TextDisabled("VIEW");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        const float buttonX =
+            (ImGui::GetWindowWidth() - buttonSize) * 0.5f;
+
+        ImGui::SetCursorPosX(buttonX);
+
+        const bool orbitActive =
+            state.activeNavigationTool == NavigationTool::Orbit;
+
+        if (orbitActive)
+        {
+            ImGui::PushStyleColor(
+                ImGuiCol_Button,
+                makeColor(45, 115, 220, 1.0f, lin)
+            );
+        }
+
+        if (ImGui::Button("O", ImVec2(buttonSize, buttonSize)))
+        {
+            state.activeNavigationTool = NavigationTool::Orbit;
+        }
+
+        if (orbitActive)
+            ImGui::PopStyleColor();
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Orbit / Rotate");
+
+        ImGui::SetCursorPosX(buttonX);
+
+        const bool panActive =
+            state.activeNavigationTool == NavigationTool::Pan;
+
+        if (panActive)
+        {
+            ImGui::PushStyleColor(
+                ImGuiCol_Button,
+                makeColor(45, 115, 220, 1.0f, lin)
+            );
+        }
+
+        if (ImGui::Button("P", ImVec2(buttonSize, buttonSize)))
+        {
+            state.activeNavigationTool = NavigationTool::Pan;
+        }
+
+        if (panActive)
+            ImGui::PopStyleColor();
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Pan");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::SetCursorPosX(buttonX);
+
+        if (ImGui::Button("+", ImVec2(buttonSize, buttonSize)))
+        {
+            state.requestZoomIn = true;
+        }
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Zoom In");
+
+        ImGui::SetCursorPosX(buttonX);
+
+        if (ImGui::Button("-", ImVec2(buttonSize, buttonSize)))
+        {
+            state.requestZoomOut = true;
+        }
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Zoom Out");
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::SetCursorPosX(buttonX);
+
+        if (ImGui::Button("R", ImVec2(buttonSize, buttonSize)))
+        {
+            state.requestResetView = true;
+        }
+
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Reset / Fit View");
+    }
+
+    ImGui::End();
+}
+
+void UIManager::drawInfoPanel(
+    UIState& state,
+    float topY,
+    float bottomH,
+    float rightW)
+{
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+
+    const float panelX = vp->Pos.x + vp->Size.x - rightW;
+    const float panelY = vp->Pos.y + topY;
+    const float panelH = vp->Size.y - topY - bottomH;
+
+    ImGui::SetNextWindowPos(ImVec2(panelX, panelY), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(rightW, panelH), ImGuiCond_Always);
+
+    ImGui::Begin(
+        "Information",
+        nullptr,
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove
+    );
+
+    auto drawStatRow = [](const char* label, const char* value)
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", label);
+            ImGui::SameLine(170.0f);
+            ImGui::TextUnformatted(value);
+        };
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("SIMULATION METADATA");
+    ImGui::Spacing();
+
+    drawStatRow("Dataset", state.datasetName.c_str());
+    drawStatRow("Simulation Time", state.simTimestamp.c_str());
+
+    char valueBuffer[64];
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.2f km",
+        state.cameraAltitudeKm);
+    drawStatRow("Camera Altitude", valueBuffer);
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.4f",
+        state.centerLatitude);
+    drawStatRow("Center Latitude", valueBuffer);
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.4f",
+        state.centerLongitude);
+    drawStatRow("Center Longitude", valueBuffer);
+
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("PERFORMANCE & STATISTICS");
+    ImGui::Spacing();
+
+    // Active particles
+    snprintf(valueBuffer, sizeof(valueBuffer), "%u",
+        state.activeParticles);
+    drawStatRow("Active Particles", valueBuffer);
+
+    // Visible particles
+    snprintf(valueBuffer, sizeof(valueBuffer), "%u",
+        state.visibleParticles);
+    drawStatRow("Visible Particles", valueBuffer);
+
+    // Frame time
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.2f ms",
+        state.frameTimeMs);
+    drawStatRow("Frame Time", valueBuffer);
+
+    ImGui::Spacing();
+
+    // Compute Load
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Compute Load");
+    ImGui::SameLine(170.0f);
+
+    ImGui::PushItemWidth(-1.0f);
+    ImGui::ProgressBar(
+        std::clamp(state.computeLoadPercent / 100.0f, 0.0f, 1.0f),
+        ImVec2(-1.0f, 16.0f),
+        nullptr
+    );
+    ImGui::PopItemWidth();
+
+    ImGui::Spacing();
+
+    // GPU Memory
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("GPU Memory (VRAM)");
+    ImGui::SameLine(170.0f);
+
+    snprintf(valueBuffer, sizeof(valueBuffer), "%.1f MB / 8192 MB",
+        state.gpuMemoryMB);
+
+    ImGui::ProgressBar(
+        std::clamp(state.gpuMemoryMB / 8192.0f, 0.0f, 1.0f),
+        ImVec2(-1.0f, 16.0f),
+        valueBuffer
+    );
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Text("SCIENTIFIC ANALYTICS");
+    ImGui::Spacing();
+
+    const float availablePanelWidth = ImGui::GetContentRegionAvail().x;
+    const float chartWidth = (availablePanelWidth - 12.0f) / 2.0f;
+    const float temperatureChartWidth = availablePanelWidth;
+
+    const ImVec2 chartSize(chartWidth, 210.0f);
+    const ImVec2 windChartSize(availablePanelWidth, 210.0f);
+
+    // Temperature Distribution
+    ImGui::BeginChild(
+        "TemperatureChart",
+        ImVec2(temperatureChartWidth, 210.0f),
+        true
+    );
+
+    ImGui::Text("Temperature");
+    ImGui::TextDisabled("Distribution");
+    ImGui::Separator();
+
+    ImGui::BeginDisabled(state.isPlaying);
+
+    if (ImGui::Button("Generate##Temperature"))
+        state.requestTemperatureHistogram = true;
+
+    ImGui::EndDisabled();
+
+    if (state.isPlaying)
+        ImGui::TextDisabled("Pause simulation to generate");
+
+    if (state.hasTemperatureHistogram)
+    {
+        ImGui::Spacing();
+
+        if (state.temperatureHistogramIsStale)
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.65f, 0.2f, 1.0f),
+                "Snapshot outdated");
+        else
+            ImGui::TextColored(
+                ImVec4(0.3f, 0.85f, 0.4f, 1.0f),
+                "Current snapshot");
+
+        ImGui::Text(
+            "Range: %.3f - %.3f",
+            state.temperatureMin,
+            state.temperatureMax);
+
+        ImGui::Text(
+            "Valid particles: %u",
+            state.temperatureValidCount);
+
+        // Reserve space for the histogram.
+        const float chartHeight = 65.0f;
+        const ImVec2 chartOrigin = ImGui::GetCursorScreenPos();
+        const float availableWidth = ImGui::GetContentRegionAvail().x;
+
+        ImGui::InvisibleButton("TemperatureHistogramArea", ImVec2(availableWidth, chartHeight));
+
+        const bool histogramHovered = ImGui::IsItemHovered();
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+        const float maxBarHeight = chartHeight - 4.0f;
+        const float barWidth = availableWidth / 64.0f;
+
+        uint32_t maxBinCount = 0;
+
+        for (uint32_t count : state.temperatureHistogramBins)
+            maxBinCount = std::max(maxBinCount, count);
+
+        // Five temperature scale labels.
+        const float minTemp = state.temperatureMin;
+        const float maxTemp = state.temperatureMax;
+        const float range = maxTemp - minTemp;
+
+        if (maxBinCount > 0)
+        {
+            for (uint32_t i = 0; i < 64; ++i)
+            {
+                const float normalizedHeight =
+                    static_cast<float>(state.temperatureHistogramBins[i]) /
+                    static_cast<float>(maxBinCount);
+
+                const float barHeight = normalizedHeight * maxBarHeight;
+
+                const ImVec2 barMin(
+                    chartOrigin.x + i * barWidth,
+                    chartOrigin.y + chartHeight - barHeight);
+
+                const ImVec2 barMax(
+                    chartOrigin.x + (i + 1) * barWidth - 1.0f,
+                    chartOrigin.y + chartHeight);
+
+                // Same temperature gradient used by the Color Mapping legend.
+                const ImU32 temperatureColors[4] = {
+                    makeU32(25,  75,  230, 255, useLinearColors),
+                    makeU32(30,  200, 230, 255, useLinearColors),
+                    makeU32(240, 215, 70,  255, useLinearColors),
+                    makeU32(235, 65,  30,  255, useLinearColors)
+                };
+
+                // Map each histogram bin to a position in the four-color gradient.
+                const float colorPosition =
+                    (static_cast<float>(i) / 63.0f) * 3.0f;
+
+                const int colorSegment = std::min(
+                    static_cast<int>(colorPosition),
+                    2);
+
+                const float colorAlpha = colorPosition - colorSegment;
+
+                const ImVec4 colorA =
+                    ImGui::ColorConvertU32ToFloat4(temperatureColors[colorSegment]);
+
+                const ImVec4 colorB =
+                    ImGui::ColorConvertU32ToFloat4(temperatureColors[colorSegment + 1]);
+
+                const ImVec4 interpolatedColor(
+                    colorA.x + (colorB.x - colorA.x) * colorAlpha,
+                    colorA.y + (colorB.y - colorA.y) * colorAlpha,
+                    colorA.z + (colorB.z - colorA.z) * colorAlpha,
+                    1.0f
+                );
+
+                const ImU32 barColor =
+                    ImGui::ColorConvertFloat4ToU32(interpolatedColor);
+
+                const bool barHovered =
+                    histogramHovered &&
+                    ImGui::IsMouseHoveringRect(barMin, barMax);
+
+                drawList->AddRectFilled(
+                    barMin,
+                    barMax,
+                    barColor
+                );
+
+                if (barHovered)
+                {
+                    drawList->AddRect(
+                        barMin,
+                        barMax,
+                        IM_COL32(255, 255, 255, 255),
+                        0.0f,
+                        0,
+                        2.0f
+                    );
+                }
+
+                if (histogramHovered &&
+                    ImGui::IsMouseHoveringRect(barMin, barMax))
+                {
+                    const float binWidth =
+                        (maxTemp - minTemp) / 64.0f;
+
+                    const float binMin =
+                        minTemp + static_cast<float>(i) * binWidth;
+
+                    const float binMax = binMin + binWidth;
+
+                    ImGui::BeginTooltip();
+
+                    ImGui::Text("Bin: %u / 63", i);
+                    ImGui::Text("Temperature: %.3f - %.3f", binMin, binMax);
+                    ImGui::Text(
+                        "Particles: %u",
+                        state.temperatureHistogramBins[i]
+                    );
+
+                    ImGui::EndTooltip();
+                }
+            }
+        }
+
+        if (std::isfinite(minTemp) && std::isfinite(maxTemp) && range > 0.0f)
+        {
+            const bool containsZero = minTemp < 0.0f && maxTemp > 0.0f;
+
+            float tickValues[5];
+            float tickPositions[5];
+
+            tickValues[0] = minTemp;
+            tickValues[1] = minTemp + range * 0.25f;
+            tickValues[3] = minTemp + range * 0.75f;
+            tickValues[4] = maxTemp;
+
+            tickPositions[0] = 0.0f;
+            tickPositions[1] = 0.25f;
+            tickPositions[3] = 0.75f;
+            tickPositions[4] = 1.0f;
+
+            if (containsZero)
+            {
+                tickValues[2] = 0.0f;
+                tickPositions[2] = (0.0f - minTemp) / range;
+            }
+            else
+            {
+                tickValues[2] = minTemp + range * 0.5f;
+                tickPositions[2] = 0.5f;
+            }
+
+            for (int i = 0; i < 5; ++i)
+            {
+                char label[32];
+                snprintf(label, sizeof(label), "%.2f", tickValues[i]);
+
+                const float textWidth = ImGui::CalcTextSize(label).x;
+
+                float x = chartOrigin.x +
+                    tickPositions[i] * availableWidth - textWidth * 0.5f;
+
+                x = std::clamp(
+                    x,
+                    chartOrigin.x,
+                    chartOrigin.x + availableWidth - textWidth
+                );
+
+                drawList->AddText(
+                    ImVec2(x, chartOrigin.y + chartHeight + 2.0f),
+                    IM_COL32(150, 165, 190, 255),
+                    label
+                );
+            }
+
+            ImGui::Dummy(ImVec2(availableWidth, 18.0f));
+        }
+        else
+        {
+            // All particles have the same temperature.
+            ImGui::TextDisabled("Constant temperature: %.2f", minTemp);
+        }
+    }
+    else
+    {
+        ImGui::Spacing();
+        ImGui::TextDisabled("No histogram generated");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::TextDisabled(
+        "Snapshot time: %.4f",
+        state.temperatureSnapshotTime
+    );
+
+    ImGui::TextDisabled(
+        "Frames: %u -> %u",
+        state.temperatureSnapshotFirstFrame,
+        state.temperatureSnapshotSecondFrame
+    );
+
+    ImGui::TextDisabled(
+        "Interpolation: %.3f",
+        state.temperatureSnapshotAlpha
+    );
+
+    ImGui::EndChild();
+
+    // Wind Speed Distribution
+    ImGui::BeginChild("WindChart", windChartSize, true);
+
+    ImGui::Text("Wind Speed");
+    ImGui::TextDisabled("Distribution");
+    ImGui::Separator();
+
+    // Generate button is available only while paused.
+    ImGui::BeginDisabled(state.isPlaying);
+
+    if (ImGui::Button("Generate##Wind"))
+        state.requestWindHistogram = true;
+
+    ImGui::EndDisabled();
+
+    if (state.isPlaying)
+        ImGui::TextDisabled("Pause simulation to generate");
+
+    if (state.hasWindHistogram)
+    {
+        ImGui::Spacing();
+
+        if (state.windHistogramIsStale)
+        {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.65f, 0.2f, 1.0f),
+                "Snapshot outdated"
+            );
+        }
+        else
+        {
+            ImGui::TextColored(
+                ImVec4(0.3f, 0.85f, 0.4f, 1.0f),
+                "Current snapshot"
+            );
+        }
+
+        ImGui::Text(
+            "Range: %.3f - %.3f",
+            state.windSpeedColorRange.minValue,
+            state.windSpeedColorRange.maxValue
+        );
+
+        // Reserve space for the histogram.
+        const float chartHeight = 65.0f;
+        const ImVec2 chartOrigin = ImGui::GetCursorScreenPos();
+        const float availableWidth = ImGui::GetContentRegionAvail().x;
+
+        ImGui::InvisibleButton(
+            "WindHistogramArea",
+            ImVec2(availableWidth, chartHeight)
+        );
+
+        const bool histogramHovered = ImGui::IsItemHovered();
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+        const float maxBarHeight = chartHeight - 3.0f;
+        const float barWidth = availableWidth / 64.0f;
+
+        uint32_t maxBinCount = 0;
+
+        for (uint32_t count : state.windHistogramBins)
+            maxBinCount = std::max(maxBinCount, count);
+
+        const float minSpeed = state.windSpeedColorRange.minValue;
+        const float maxSpeed = state.windSpeedColorRange.maxValue;
+        const float speedRange = maxSpeed - minSpeed;
+
+        if (maxBinCount > 0)
+        {
+            for (uint32_t i = 0; i < 64; ++i)
+            {
+                const float normalizedHeight =
+                    static_cast<float>(state.windHistogramBins[i]) /
+                    static_cast<float>(maxBinCount);
+
+                const float barHeight =
+                    normalizedHeight * maxBarHeight;
+
+                const ImVec2 barMin(
+                    chartOrigin.x + i * barWidth,
+                    chartOrigin.y + chartHeight - barHeight
+                );
+
+                const ImVec2 barMax(
+                    chartOrigin.x + (i + 1) * barWidth - 1.0f,
+                    chartOrigin.y + chartHeight
+                );
+
+                const ImU32 windColors[4] = {
+    makeU32(25,  75,  230, 255, useLinearColors),
+    makeU32(30,  200, 230, 255, useLinearColors),
+    makeU32(240, 215, 70,  255, useLinearColors),
+    makeU32(235, 65,  30,  255, useLinearColors)
+                };
+
+                const float colorPosition =
+                    (static_cast<float>(i) / 63.0f) * 3.0f;
+
+                const int colorSegment = std::min(
+                    static_cast<int>(colorPosition),
+                    2
+                );
+
+                const float colorAlpha =
+                    colorPosition - colorSegment;
+
+                const ImVec4 colorA =
+                    ImGui::ColorConvertU32ToFloat4(
+                        windColors[colorSegment]
+                    );
+
+                const ImVec4 colorB =
+                    ImGui::ColorConvertU32ToFloat4(
+                        windColors[colorSegment + 1]
+                    );
+
+                const ImVec4 interpolatedColor(
+                    colorA.x + (colorB.x - colorA.x) * colorAlpha,
+                    colorA.y + (colorB.y - colorA.y) * colorAlpha,
+                    colorA.z + (colorB.z - colorA.z) * colorAlpha,
+                    1.0f
+                );
+
+                const ImU32 color =
+                    ImGui::ColorConvertFloat4ToU32(interpolatedColor);
+
+                const bool barHovered =
+                    histogramHovered &&
+                    ImGui::IsMouseHoveringRect(barMin, barMax);
+
+                drawList->AddRectFilled(
+                    barMin,
+                    barMax,
+                    color
+                );
+
+                if (barHovered)
+                {
+                    drawList->AddRect(
+                        barMin,
+                        barMax,
+                        IM_COL32(255, 255, 255, 255),
+                        0.0f,
+                        0,
+                        2.0f
+                    );
+
+                    ImGui::BeginTooltip();
+
+                    ImGui::Text("Bin: %u / 63", i);
+
+                    if (speedRange > 0.0f)
+                    {
+                        const float binWidth = speedRange / 64.0f;
+
+                        const float binMin =
+                            minSpeed + static_cast<float>(i) * binWidth;
+
+                        const float binMax = binMin + binWidth;
+
+                        ImGui::Text(
+                            "Wind speed: %.3f - %.3f",
+                            binMin,
+                            binMax
+                        );
+                    }
+                    else
+                    {
+                        ImGui::Text(
+                            "Wind speed: %.3f (constant)",
+                            minSpeed
+                        );
+                    }
+
+                    ImGui::Text(
+                        "Particles: %u",
+                        state.windHistogramBins[i]
+                    );
+
+                    ImGui::EndTooltip();
+                }
+            }
+        }
+
+        // Minimum and maximum scale labels.
+        char minLabel[32];
+        char maxLabel[32];
+
+        snprintf(minLabel, sizeof(minLabel), "%.2f", minSpeed);
+        snprintf(maxLabel, sizeof(maxLabel), "%.2f", maxSpeed);
+
+        const ImU32 labelColor =
+            IM_COL32(150, 165, 190, 255);
+
+        drawList->AddText(
+            ImVec2(chartOrigin.x, chartOrigin.y + chartHeight + 2.0f),
+            labelColor,
+            minLabel
+        );
+
+        const float maxLabelWidth =
+            ImGui::CalcTextSize(maxLabel).x;
+
+        drawList->AddText(
+            ImVec2(
+                chartOrigin.x + availableWidth - maxLabelWidth,
+                chartOrigin.y + chartHeight + 2.0f
+            ),
+            labelColor,
+            maxLabel
+        );
+
+        ImGui::Dummy(ImVec2(availableWidth, 17.0f));
+    }
+    else
+    {
+        ImGui::Spacing();
+        ImGui::TextDisabled("No histogram generated");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    ImGui::TextDisabled(
+        "Snapshot time: %.4f",
+        state.windSnapshotTime
+    );
+
+    ImGui::TextDisabled(
+        "Frames: %u -> %u",
+        state.windSnapshotFirstFrame,
+        state.windSnapshotSecondFrame
+    );
+
+    ImGui::TextDisabled(
+        "Interpolation: %.3f",
+        state.windSnapshotAlpha
+    );
+
+    ImGui::EndChild();
+
+
+    // Humidity Distribution
+    ImGui::BeginChild("HumidityChart", windChartSize, true);
+
+    ImGui::Text("Humidity");
+    ImGui::TextDisabled("Distribution");
+    ImGui::Separator();
+
+    // Generate button is available only while paused.
+    ImGui::BeginDisabled(state.isPlaying);
+
+    if (ImGui::Button("Generate##Humidity"))
+        state.requestHumidityHistogram = true;
+
+    ImGui::EndDisabled();
+
+    if (state.isPlaying)
+        ImGui::TextDisabled("Pause simulation to generate");
+
+    if (state.hasHumidityHistogram)
+    {
+        ImGui::Spacing();
+
+        if (state.humidityHistogramIsStale)
+        {
+            ImGui::TextColored(
+                ImVec4(1.0f, 0.65f, 0.2f, 1.0f),
+                "Snapshot outdated"
+            );
+        }
+        else
+        {
+            ImGui::TextColored(
+                ImVec4(0.3f, 0.85f, 0.4f, 1.0f),
+                "Current snapshot"
+            );
+        }
+
+        ImGui::Text(
+            "Range: %.4f - %.4f",
+            state.humidityColorRange.minValue,
+            state.humidityColorRange.maxValue
+        );
+
+        ImGui::Text(
+            "Valid particles: %u",
+            state.humidityValidCount
+        );
+
+        // Reserve space for the histogram.
+        const float chartHeight = 65.0f;
+        const ImVec2 chartOrigin = ImGui::GetCursorScreenPos();
+        const float availableWidth = ImGui::GetContentRegionAvail().x;
+
+        ImGui::InvisibleButton(
+            "HumidityHistogramArea",
+            ImVec2(availableWidth, chartHeight)
+        );
+
+        const bool histogramHovered = ImGui::IsItemHovered();
+
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+
+        const float maxBarHeight = chartHeight - 3.0f;
+        const float barWidth = availableWidth / 64.0f;
+
+        uint32_t maxBinCount = 0;
+
+        for (uint32_t count : state.humidityHistogramBins)
+            maxBinCount = std::max(maxBinCount, count);
+
+        const float minHumidity = state.humidityColorRange.minValue;
+        const float maxHumidity = state.humidityColorRange.maxValue;
+        const float humidityRange = maxHumidity - minHumidity;
+
+        if (maxBinCount > 0)
+        {
+            for (uint32_t i = 0; i < 64; ++i)
+            {
+                const float normalizedHeight =
+                    static_cast<float>(state.humidityHistogramBins[i]) /
+                    static_cast<float>(maxBinCount);
+
+                const float barHeight =
+                    normalizedHeight * maxBarHeight;
+
+                const ImVec2 barMin(
+                    chartOrigin.x + i * barWidth,
+                    chartOrigin.y + chartHeight - barHeight
+                );
+
+                const ImVec2 barMax(
+                    chartOrigin.x + (i + 1) * barWidth - 1.0f,
+                    chartOrigin.y + chartHeight
+                );
+
+                // Humidity gradient: dark blue to cyan.
+                // Same four-color gradient used by particle.frag.
+                const ImU32 humidityColors[4] = {
+                    makeU32(26,  77,  255, 255, useLinearColors),
+                    makeU32(0,   230, 230, 255, useLinearColors),
+                    makeU32(255, 230, 26,  255, useLinearColors),
+                    makeU32(255, 51,  26,  255, useLinearColors)
+                };
+
+                const float t = static_cast<float>(i) / 63.0f;
+
+                int colorSegment = 0;
+                float colorAlpha = 0.0f;
+
+                if (t < 0.33f)
+                {
+                    colorSegment = 0;
+                    colorAlpha = t / 0.33f;
+                }
+                else if (t < 0.66f)
+                {
+                    colorSegment = 1;
+                    colorAlpha = (t - 0.33f) / 0.33f;
+                }
+                else
+                {
+                    colorSegment = 2;
+                    colorAlpha = (t - 0.66f) / 0.34f;
+                }
+
+                const ImVec4 colorA =
+                    ImGui::ColorConvertU32ToFloat4(
+                        humidityColors[colorSegment]
+                    );
+
+                const ImVec4 colorB =
+                    ImGui::ColorConvertU32ToFloat4(
+                        humidityColors[colorSegment + 1]
+                    );
+
+                const ImVec4 interpolatedColor(
+                    colorA.x + (colorB.x - colorA.x) * colorAlpha,
+                    colorA.y + (colorB.y - colorA.y) * colorAlpha,
+                    colorA.z + (colorB.z - colorA.z) * colorAlpha,
+                    1.0f
+                );
+
+                const ImU32 color =
+                    ImGui::ColorConvertFloat4ToU32(interpolatedColor);
+
+                const bool barHovered =
+                    histogramHovered &&
+                    ImGui::IsMouseHoveringRect(barMin, barMax);
+
+                drawList->AddRectFilled(
+                    barMin,
+                    barMax,
+                    color
+                );
+
+                if (barHovered)
+                {
+                    drawList->AddRect(
+                        barMin,
+                        barMax,
+                        IM_COL32(255, 255, 255, 255),
+                        0.0f,
+                        0,
+                        2.0f
+                    );
+
+                    const float binWidth =
+                        humidityRange / 64.0f;
+
+                    const float binMin =
+                        minHumidity + static_cast<float>(i) * binWidth;
+
+                    const float binMax = binMin + binWidth;
+
+                    ImGui::BeginTooltip();
+
+                    ImGui::Text("Bin: %u / 63", i);
+
+                    ImGui::Text(
+                        "Humidity: %.5f - %.5f",
+                        binMin,
+                        binMax
+                    );
+
+                    ImGui::Text(
+                        "Particles: %u",
+                        state.humidityHistogramBins[i]
+                    );
+
+                    ImGui::EndTooltip();
+                }
+            }
+        }
+
+        // Minimum and maximum scale labels.
+        char minLabel[32];
+        char maxLabel[32];
+
+        snprintf(minLabel, sizeof(minLabel), "%.3f", minHumidity);
+        snprintf(maxLabel, sizeof(maxLabel), "%.3f", maxHumidity);
+
+        const ImU32 labelColor =
+            IM_COL32(150, 165, 190, 255);
+
+        drawList->AddText(
+            ImVec2(chartOrigin.x, chartOrigin.y + chartHeight + 2.0f),
+            labelColor,
+            minLabel
+        );
+
+        const float maxLabelWidth =
+            ImGui::CalcTextSize(maxLabel).x;
+
+        drawList->AddText(
+            ImVec2(
+                chartOrigin.x + availableWidth - maxLabelWidth,
+                chartOrigin.y + chartHeight + 2.0f
+            ),
+            labelColor,
+            maxLabel
+        );
+
+        ImGui::Dummy(ImVec2(availableWidth, 17.0f));
+    }
+    else
+    {
+        ImGui::Spacing();
+        ImGui::TextDisabled("No histogram generated");
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    ImGui::TextDisabled(
+        "Snapshot time: %.4f",
+        state.humiditySnapshotTime
+    );
+
+    ImGui::TextDisabled(
+        "Frames: %u -> %u",
+        state.humiditySnapshotFirstFrame,
+        state.humiditySnapshotSecondFrame
+    );
+
+    ImGui::TextDisabled(
+        "Interpolation: %.3f",
+        state.humiditySnapshotAlpha
+    );
+
+    ImGui::EndChild();
+
+    // Vertical Temperature Profile
+    ImGui::BeginChild("TemperatureProfileChart", windChartSize, true);
+    ImGui::Text("Vertical Profile");
+    ImGui::TextDisabled("Altitude vs Temperature");
+    ImGui::Separator();
+    if (ImGui::Button("Generate##Profile"))
+        state.requestTemperatureProfile = true;
+
+    ImGui::EndChild();
+
+    ImGui::End();
+
+
 }

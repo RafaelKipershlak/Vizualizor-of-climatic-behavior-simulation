@@ -71,6 +71,7 @@ class VulkanBuffer
         // Helper to find GPU memory type (Host Visible vs. Device Local)
         static uint32_t findMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties);
 
+        bool invalidateMappedMemory();
 
         /**
          * @brief Copies CPU data into the persistently mapped buffer.

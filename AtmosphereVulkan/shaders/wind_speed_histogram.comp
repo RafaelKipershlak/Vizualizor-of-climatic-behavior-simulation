@@ -1,0 +1,68 @@
+#version 450
+
+struct Particle
+{
+    vec3 position;
+    float temperature;
+    vec3 velocity;
+    float internalEnergy;
+    uint typeIndex;
+    uint packedAttributes;
+};
+
+
+layout(std430, set = 0, binding = 0) readonly buffer ParticleBuffer
+{
+    Particle particles[];
+};
+
+layout(std430, set = 0, binding = 1) buffer Histogram
+{
+    uint bins[64];
+};
+
+layout(push_constant) uniform PushConstants
+{
+    uint particleCount;
+    float minSpeed;
+    float maxSpeed;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+
+    if (index >= pc.particleCount)
+        return;
+
+    vec3 velocity = particles[index].velocity;
+    float speed = length(velocity);
+
+    if (isnan(speed) || isinf(speed))
+        return;
+
+    uint binIndex = 0;
+
+    float speedRange = pc.maxSpeed - pc.minSpeed;
+
+    if (speedRange > 0.0)
+    {
+        float normalizedSpeed =
+        (speed - pc.minSpeed) / speedRange;
+
+        normalizedSpeed = clamp(normalizedSpeed, 0.0, 1.0);
+
+        binIndex = uint(normalizedSpeed * 64.0);
+        binIndex = min(binIndex, 63u);
+    }
+    else
+    {
+        // All particles map to the center bin
+        // when the configured range has zero width.
+        binIndex = 32u;
+    }
+
+    atomicAdd(bins[binIndex], 1u);
+}

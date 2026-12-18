@@ -253,7 +253,7 @@ GraphicsPipeline::GraphicsPipeline(VkDevice device, VkFormat colorFormat, VkExte
 
     pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushConstantRange.offset = 0;
-    pushConstantRange.size = sizeof(PushConstants);
+    pushConstantRange.size = config.pushConstantSize;
 
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
 

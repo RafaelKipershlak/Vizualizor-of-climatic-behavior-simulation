@@ -1,0 +1,71 @@
+
+#version 450
+
+struct Particle {
+    vec3 position;
+    float temperature;
+
+    vec3 velocity;
+    float internalEnergy;
+
+    uint typeIndex;
+    uint packedAttributes;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer ParticleBuffer {
+    Particle particles[];
+};
+
+layout(std430, set = 0, binding = 1) buffer HistogramBuffer {
+    float minTemperature;
+    float maxTemperature;
+    uint validCount;
+    uint padding;
+    uint bins[64];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint particleCount;
+    float minTemperature;
+    float maxTemperature;
+} pc;
+
+layout(local_size_x = 256) in;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+
+    if (index >= pc.particleCount)
+        return;
+
+    if (index == 0)
+    {
+        minTemperature = pc.minTemperature;
+        maxTemperature = pc.maxTemperature;
+        padding = 0;
+    }
+
+    float temperature = particles[index].temperature;
+
+    if (isnan(temperature) || isinf(temperature))
+        return;
+
+    float range = max(
+        pc.maxTemperature - pc.minTemperature,
+        0.000001
+    );
+
+    float normalized =
+        (temperature - pc.minTemperature) / range;
+
+    normalized = clamp(normalized, 0.0, 1.0);
+
+    uint binIndex = min(
+        uint(normalized * 64.0),
+        63u
+    );
+
+    atomicAdd(bins[binIndex], 1u);
+    atomicAdd(validCount, 1u);
+}

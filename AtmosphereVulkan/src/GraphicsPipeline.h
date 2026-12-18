@@ -10,6 +10,8 @@ struct GraphicsPipelineConfig
     VkBool32 depthWriteEnable;
 
     VkBool32 blendingEnable;
+
+    uint32_t pushConstantSize;
 };
 
 class GraphicsPipeline
